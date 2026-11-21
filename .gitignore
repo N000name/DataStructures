@@ -1,0 +1,7 @@
+# .gitignore - 忽略编译产物与运行时状态
+
+*.o
+railsys
+data/*.state.csv
+data/state/groups.csv
+data/state/seats.csv
