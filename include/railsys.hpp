@@ -68,6 +68,18 @@ typedef struct {
 // 从 CSV 文件按表头装载车次，成功返回 0。
 int load_trains(const char *path, Train *out, int max, int *count);
 
+// 优先从运行时状态、否则从初始 CSV 装载车次顺序表。
+int train_state_load(SeqList *list);
+
+// 将车次顺序表保存到运行时状态文件。
+int train_state_save(const SeqList *list);
+
+// 从运行时状态文件恢复座席池，文件不存在时全空闲。
+int seat_state_load(SeatPool *pool);
+
+// 将座席池的已占用状态保存到运行时状态文件。
+int seat_state_save(const SeatPool *pool);
+
 // 初始化顺序表为空表。
 void seqlist_init(SeqList *list);
 
@@ -120,6 +132,9 @@ int cmd_train_list(int argc, char **argv);
 // 处理 train add 子命令。
 int cmd_train_add(int argc, char **argv);
 
+// 处理 train update 子命令。
+int cmd_train_update(int argc, char **argv);
+
 // 处理 train del 子命令。
 int cmd_train_del(int argc, char **argv);
 
@@ -137,6 +152,9 @@ int cmd_seat_free(int argc, char **argv);
 
 // 处理 seat list 子命令。
 int cmd_seat_list(int argc, char **argv);
+
+// 运行交互式终端界面，正常退出返回 0。
+int run_tui(void);
 
 // 初始化数据加载模块；本阶段为空实现。
 void loader_init(void);

@@ -12,6 +12,7 @@ int g_group_count = 0;
 static const Cmd kCommands[] = {
     {"train", "list", cmd_train_list, "列出全部车次"},
     {"train", "add", cmd_train_add, "新增车次"},
+    {"train", "update", cmd_train_update, "修改车次信息"},
     {"train", "del", cmd_train_del, "删除车次"},
     {"group", "list", cmd_group_list, "列出全部车组"},
     {"group", "add", cmd_group_add, "新增车组"},
@@ -28,6 +29,7 @@ static void print_usage(void)
 {
     printf("用法: railsys <noun> <action> [参数]\n");
     printf("      railsys train list [--from 站名] [--to 站名]\n");
+    printf("      railsys tui\n");
     printf("      railsys --help\n");
     printf("      railsys --version\n");
     printf("\n命令:\n");
@@ -41,6 +43,8 @@ static void print_usage(void)
     printf("\n全局选项:\n");
     printf("  --help\t显示本帮助\n");
     printf("  --version\t显示版本号\n");
+    printf("\n交互界面:\n");
+    printf("  railsys tui\t进入全屏终端界面\n");
 }
 
 // 按 noun/action 查找并执行子命令；未找到时返回用法错误。
@@ -80,6 +84,13 @@ int main(int argc, char **argv)
         print_usage();
     } else if (strcmp(argv[1], "--version") == 0) {
         printf("0.1.0\n");
+    } else if (strcmp(argv[1], "tui") == 0) {
+        if (argc != 2) {
+            fprintf(stderr, "error: usage: railsys tui\n");
+            exit_code = 2;
+        } else {
+            exit_code = run_tui();
+        }
     } else {
         exit_code = dispatch_command(argc, argv);
     }

@@ -26,7 +26,7 @@ static int copy_field(char *dest, size_t size, const char *src)
 }
 
 // 从 CSV 或已有运行时状态装载全部车次到顺序表，成功返回 0。
-static int load_seqlist(SeqList *list)
+int train_state_load(SeqList *list)
 {
     FILE *state;
     const char *source = kTrainDataPath;
@@ -51,7 +51,7 @@ static int load_seqlist(SeqList *list)
 }
 
 // 将顺序表中的全部车次保存到运行时状态文件，成功返回 0。
-static int save_train_state(const SeqList *list)
+int train_state_save(const SeqList *list)
 {
     FILE *file;
     int i;
@@ -125,7 +125,7 @@ int cmd_train_list(int argc, char **argv)
         }
     }
 
-    if (load_seqlist(&list) != 0) {
+    if (train_state_load(&list) != 0) {
         return 1;
     }
 
@@ -208,17 +208,133 @@ int cmd_train_add(int argc, char **argv)
     }
     train.seats = (int)seats;
 
-    if (load_seqlist(&list) != 0) {
+    if (train_state_load(&list) != 0) {
         return 1;
     }
     if (seqlist_add(&list, &train) != 0) {
         fprintf(stderr, "error: train storage is full\n");
         return 1;
     }
-    if (save_train_state(&list) != 0) {
+    if (train_state_save(&list) != 0) {
         return 1;
     }
 
+    return 0;
+}
+
+// 处理 train update 子命令，修改已有车次的非编号字段。
+int cmd_train_update(int argc, char **argv)
+{
+    const char *id = nullptr;
+    const char *from = nullptr;
+    const char *to = nullptr;
+    const char *depart = nullptr;
+    const char *arrive = nullptr;
+    const char *seats_text = nullptr;
+    SeqList list;
+    Train updated;
+    Train *target;
+    char *end = nullptr;
+    long seats = 0;
+    int has_field = 0;
+    int i;
+
+    if (argc < 4 || argc % 2 != 0) {
+        fprintf(stderr, "error: usage: railsys train update --id <id> "
+                        "[--from <from>] [--to <to>] "
+                        "[--depart <HH:MM>] [--arrive <HH:MM>] "
+                        "[--seats <n>]\n");
+        return 2;
+    }
+
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--id") == 0) {
+            id = argv[i + 1];
+        } else if (strcmp(argv[i], "--from") == 0) {
+            from = argv[i + 1];
+        } else if (strcmp(argv[i], "--to") == 0) {
+            to = argv[i + 1];
+        } else if (strcmp(argv[i], "--depart") == 0) {
+            depart = argv[i + 1];
+        } else if (strcmp(argv[i], "--arrive") == 0) {
+            arrive = argv[i + 1];
+        } else if (strcmp(argv[i], "--seats") == 0) {
+            seats_text = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (id == nullptr ||
+        (from == nullptr && to == nullptr && depart == nullptr &&
+         arrive == nullptr && seats_text == nullptr)) {
+        fprintf(stderr, "error: usage: railsys train update --id <id> "
+                        "[--from <from>] [--to <to>] "
+                        "[--depart <HH:MM>] [--arrive <HH:MM>] "
+                        "[--seats <n>]\n");
+        return 2;
+    }
+
+    if (train_state_load(&list) != 0) {
+        return 1;
+    }
+    target = seqlist_find_by_id(&list, id);
+    if (target == nullptr) {
+        fprintf(stderr, "error: train not found: %s\n", id);
+        return 1;
+    }
+    updated = *target;
+
+    if (from != nullptr) {
+        if (copy_field(updated.from, sizeof(updated.from), from) != 0) {
+            fprintf(stderr, "error: train field is too long\n");
+            return 2;
+        }
+        has_field = 1;
+    }
+    if (to != nullptr) {
+        if (copy_field(updated.to, sizeof(updated.to), to) != 0) {
+            fprintf(stderr, "error: train field is too long\n");
+            return 2;
+        }
+        has_field = 1;
+    }
+    if (depart != nullptr) {
+        if (copy_field(updated.depart, sizeof(updated.depart),
+                       depart) != 0) {
+            fprintf(stderr, "error: train field is too long\n");
+            return 2;
+        }
+        has_field = 1;
+    }
+    if (arrive != nullptr) {
+        if (copy_field(updated.arrive, sizeof(updated.arrive),
+                       arrive) != 0) {
+            fprintf(stderr, "error: train field is too long\n");
+            return 2;
+        }
+        has_field = 1;
+    }
+    if (seats_text != nullptr) {
+        seats = strtol(seats_text, &end, 10);
+        if (end == seats_text || *end != '\0' ||
+            seats <= 0 || seats > INT_MAX) {
+            fprintf(stderr, "error: invalid value for --seats: %s\n",
+                    seats_text);
+            return 2;
+        }
+        updated.seats = (int)seats;
+        has_field = 1;
+    }
+    if (!has_field) {
+        return 2;
+    }
+
+    *target = updated;
+    if (train_state_save(&list) != 0) {
+        return 1;
+    }
     return 0;
 }
 
@@ -235,14 +351,14 @@ int cmd_train_del(int argc, char **argv)
     }
     id = argv[1];
 
-    if (load_seqlist(&list) != 0) {
+    if (train_state_load(&list) != 0) {
         return 1;
     }
     if (seqlist_del_by_id(&list, id) != 0) {
         fprintf(stderr, "error: train not found: %s\n", id);
         return 1;
     }
-    if (save_train_state(&list) != 0) {
+    if (train_state_save(&list) != 0) {
         return 1;
     }
 
@@ -312,7 +428,7 @@ int cmd_group_add(int argc, char **argv)
 }
 
 // 从 data/state/seats.csv 恢复座席池，文件不存在时保持全空闲。
-static int load_seat_state(SeatPool *pool)
+int seat_state_load(SeatPool *pool)
 {
     FILE *file;
     char line[32];
@@ -400,7 +516,7 @@ static int load_seat_state(SeatPool *pool)
 }
 
 // 将全部已占用座席按链表顺序写入状态文件，成功返回 0。
-static int save_seat_state(const SeatPool *pool)
+int seat_state_save(const SeatPool *pool)
 {
     FILE *file;
     int index;
@@ -459,7 +575,7 @@ int cmd_seat_alloc(int argc, char **argv)
         count = (int)value;
     }
 
-    if (load_seat_state(&pool) != 0) {
+    if (seat_state_load(&pool) != 0) {
         return 1;
     }
 
@@ -470,7 +586,7 @@ int cmd_seat_alloc(int argc, char **argv)
         printf("allocated\t%s\n", seat_id);
     }
 
-    if (save_seat_state(&pool) != 0) {
+    if (seat_state_save(&pool) != 0) {
         return 1;
     }
     return 0;
@@ -489,14 +605,14 @@ int cmd_seat_free(int argc, char **argv)
     }
     id = argv[1];
 
-    if (load_seat_state(&pool) != 0) {
+    if (seat_state_load(&pool) != 0) {
         return 1;
     }
     if (seat_free(&pool, id) != 0) {
         fprintf(stderr, "error: seat not found: %s\n", id);
         return 1;
     }
-    if (save_seat_state(&pool) != 0) {
+    if (seat_state_save(&pool) != 0) {
         return 1;
     }
 
@@ -515,7 +631,7 @@ int cmd_seat_list(int argc, char **argv)
         return 2;
     }
 
-    if (load_seat_state(&pool) != 0) {
+    if (seat_state_load(&pool) != 0) {
         return 1;
     }
     seat_print(&pool);
