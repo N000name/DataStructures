@@ -6,6 +6,7 @@
 #define MAX_TRAINS 100
 #define MAX_GROUPS 50
 #define SEAT_TOTAL 60
+#define RAILSYS_VERSION "2.0"
 
 // 一个车次的基础信息，字段长度用于容纳 CSV 中的文本。
 typedef struct {
@@ -23,9 +24,25 @@ typedef struct {
     int length;
 } SeqList;
 
-// 单链表中的一个车厢节点。
+// 一节车厢内的一个座席槽位。
+typedef struct {
+    char id[8];
+    int next;
+    int used;
+} Seat;
+
+// 一节车厢的座席池，用数组下标维护空闲/占用链表。
+typedef struct {
+    Seat slots[SEAT_TOTAL];
+    int capacity;
+    int free_head;
+    int used_head;
+} SeatPool;
+
+// 单链表中的一节车厢，拥有独立的座席池。
 typedef struct Coach {
     char id[16];
+    SeatPool seats;
     struct Coach *next;
 } Coach;
 
@@ -39,20 +56,6 @@ typedef struct {
 // 当前进程共享的编组存储，由 main 初始化并在返回前释放。
 extern Group g_groups[MAX_GROUPS];
 extern int g_group_count;
-
-// 静态链表中的一个座席槽位。
-typedef struct {
-    char id[8];
-    int next;
-    int used;
-} Seat;
-
-// 用数组下标维护空闲链表和已占用链表的座席池。
-typedef struct {
-    Seat slots[SEAT_TOTAL];
-    int free_head;
-    int used_head;
-} SeatPool;
 
 // 子命令处理函数类型：argc/argv 为命令后剩余的参数。
 typedef int (*Handler)(int argc, char **argv);
@@ -74,12 +77,6 @@ int train_state_load(SeqList *list);
 // 将车次顺序表保存到运行时状态文件。
 int train_state_save(const SeqList *list);
 
-// 从运行时状态文件恢复座席池，文件不存在时全空闲。
-int seat_state_load(SeatPool *pool);
-
-// 将座席池的已占用状态保存到运行时状态文件。
-int seat_state_save(const SeatPool *pool);
-
 // 初始化顺序表为空表。
 void seqlist_init(SeqList *list);
 
@@ -98,24 +95,51 @@ void group_init_all(Group *groups, int *n);
 // 查找指定车次的编组，找不到返回 nullptr。
 Group *group_find(Group *groups, int n, const char *train_id);
 
-// 向指定车次追加车厢，成功返回 0，编组已满返回 -1。
+// 在指定编组内查找车厢，找不到返回 nullptr。
+Coach *group_find_coach(Group *group, const char *coach_id);
+
+// 新建车次编组并自动生成默认车厢 C1，成功返回 0。
+int group_create_train(Group *groups, int *n, const char *train_id,
+                       int seat_count);
+
+// 向已有编组追加车厢，成功返回 0，失败返回 -1。
+int group_add_coach(Group *groups, int *n, const char *train_id,
+                    const char *coach_id, int seat_count);
+
+// 删除车厢；删掉最后一节时同时删除该编组，成功返回 0。
+int group_del_coach(Group *groups, int *n, const char *train_id,
+                    const char *coach_id);
+
+// 兼容旧接口：追加一节默认 60 座车厢，成功返回 0。
 int group_append(Group *groups, int n, const char *train_id,
                  const char *coach_id);
 
-// 按顺序打印指定车次的全部车厢编号。
+// 打印指定编组中的车厢、座位数和占用数。
 void group_print(Group *groups, int n, const char *train_id);
 
 // 释放全部编组中的车厢节点。
 void group_destroy_all(Group *groups, int n);
 
-// 从 data/state/groups.csv 装载编组，文件不存在时按空表处理。
+// 从 data/state/groups/groups.csv 装载编组，文件不存在时按空表处理。
 int group_load_state(Group *groups, int *n);
 
-// 将全部编组重写到 data/state/groups.csv。
+// 将全部编组重写到 data/state/groups/groups.csv。
 int group_save_state(Group *groups, int n);
 
-// 初始化座席池，把所有座席串成空闲链表。
+// 从 data/state/seats/seats.csv 恢复每节车厢的座席占用状态。
+int seat_state_load(Group *groups, int n);
+
+// 将每节车厢的座席占用状态重写到 data/state/seats/seats.csv。
+int seat_state_save(const Group *groups, int n);
+
+// 初始化座席池，默认把所有 60 个座席串成空闲链表。
 void seat_init(SeatPool *pool);
+
+// 按指定容量初始化座席池，容量范围为 1..SEAT_TOTAL。
+void seat_init_count(SeatPool *pool, int capacity);
+
+// 将指定座席从空闲链表摘除并挂到已占用链表，成功返回 0。
+int seat_mark_used(SeatPool *pool, const char *id);
 
 // 从空闲链表头分配一个座席，成功返回 0，无空闲返回 -1。
 int seat_alloc(SeatPool *pool, char *out_id);
@@ -143,6 +167,9 @@ int cmd_group_list(int argc, char **argv);
 
 // 处理 group add 子命令。
 int cmd_group_add(int argc, char **argv);
+
+// 处理 group del 子命令。
+int cmd_group_del(int argc, char **argv);
 
 // 处理 seat alloc 子命令。
 int cmd_seat_alloc(int argc, char **argv);

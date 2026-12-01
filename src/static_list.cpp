@@ -5,20 +5,76 @@
 #include <cstdio>
 #include <cstring>
 
-// 初始化座席池，把所有座席串成空闲链表。
-void seat_init(SeatPool *pool)
+// 按指定容量初始化座席池，并把座席串成空闲链表。
+void seat_init_count(SeatPool *pool, int capacity)
 {
     int i;
+
+    if (capacity < 0) {
+        capacity = 0;
+    }
+    if (capacity > SEAT_TOTAL) {
+        capacity = SEAT_TOTAL;
+    }
 
     for (i = 0; i < SEAT_TOTAL; ++i) {
         snprintf(pool->slots[i].id, sizeof(pool->slots[i].id),
                  "S%02d", i + 1);
-        pool->slots[i].next = i + 1;
         pool->slots[i].used = 0;
+        pool->slots[i].next = -1;
     }
-    pool->slots[SEAT_TOTAL - 1].next = -1;
-    pool->free_head = 0;
+    for (i = 0; i < capacity; ++i) {
+        pool->slots[i].next = (i + 1 < capacity) ? i + 1 : -1;
+    }
+
+    pool->capacity = capacity;
+    pool->free_head = (capacity > 0) ? 0 : -1;
     pool->used_head = -1;
+}
+
+// 初始化座席池，默认把所有 60 个座席串成空闲链表。
+void seat_init(SeatPool *pool)
+{
+    seat_init_count(pool, SEAT_TOTAL);
+}
+
+// 将指定座席从空闲链表摘除并挂到已占用链表，成功返回 0。
+int seat_mark_used(SeatPool *pool, const char *id)
+{
+    int index = -1;
+    int previous = -1;
+    int current;
+    int i;
+
+    for (i = 0; i < pool->capacity; ++i) {
+        if (strcmp(pool->slots[i].id, id) == 0) {
+            index = i;
+            break;
+        }
+    }
+    if (index == -1 || pool->slots[index].used != 0) {
+        return -1;
+    }
+
+    current = pool->free_head;
+    while (current != -1 && current != index) {
+        previous = current;
+        current = pool->slots[current].next;
+    }
+    if (current == -1) {
+        return -1;
+    }
+
+    if (previous == -1) {
+        pool->free_head = pool->slots[index].next;
+    } else {
+        pool->slots[previous].next = pool->slots[index].next;
+    }
+
+    pool->slots[index].used = 1;
+    pool->slots[index].next = pool->used_head;
+    pool->used_head = index;
+    return 0;
 }
 
 // 从空闲链表头分配一个座席，成功返回 0，无空闲返回 -1。

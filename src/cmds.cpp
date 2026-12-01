@@ -11,7 +11,6 @@
 
 static const char kTrainDataPath[] = "data/trains.csv";
 static const char kTrainStatePath[] = "data/trains.state.csv";
-static const char kSeatStatePath[] = "data/state/seats.csv";
 
 // 将字符串复制到定长字段，超长返回 -1。
 static int copy_field(char *dest, size_t size, const char *src)
@@ -365,6 +364,18 @@ int cmd_train_del(int argc, char **argv)
     return 0;
 }
 
+// 同时保存编组定义和座席占用状态，成功返回 0。
+static int save_group_all(void)
+{
+    if (group_save_state(g_groups, g_group_count) != 0) {
+        return -1;
+    }
+    if (seat_state_save(g_groups, g_group_count) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 // 处理 group list 子命令，只读打印指定车次编组中的车厢。
 int cmd_group_list(int argc, char **argv)
 {
@@ -381,20 +392,92 @@ int cmd_group_list(int argc, char **argv)
     return 0;
 }
 
-// 处理 group add 子命令，把车厢尾插到指定车次的编组并保存状态。
+// 处理 group add 子命令，新建编组或向已有编组追加车厢。
 int cmd_group_add(int argc, char **argv)
 {
     const char *train_id = nullptr;
     const char *coach_id = nullptr;
-    int new_group;
+    const char *seats_text = nullptr;
+    char *end = nullptr;
+    long seats_value;
+    Group *group;
     int i;
 
-    if (argc != 4) {
-        fprintf(stderr, "error: usage: railsys group add --train <train_id> "
-                        "--coach <coach_id>\n");
+    if (argc % 2 != 0) {
+        fprintf(stderr, "error: usage: railsys group add --train <id> "
+                        "[--coach <id>] --seats <1-60>\n");
         return 2;
     }
 
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--coach") == 0) {
+            coach_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--seats") == 0) {
+            seats_text = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (train_id == nullptr || seats_text == nullptr) {
+        fprintf(stderr, "error: usage: railsys group add --train <id> "
+                        "[--coach <id>] --seats <1-60>\n");
+        return 2;
+    }
+
+    seats_value = strtol(seats_text, &end, 10);
+    if (end == seats_text || *end != '\0' ||
+        seats_value < 1 || seats_value > SEAT_TOTAL) {
+        fprintf(stderr, "error: invalid value for --seats: %s\n",
+                seats_text);
+        return 2;
+    }
+
+    group = group_find(g_groups, g_group_count, train_id);
+    if (group == nullptr) {
+        if (coach_id != nullptr && strcmp(coach_id, "C1") != 0) {
+            fprintf(stderr, "error: new group must start with C1\n");
+            return 2;
+        }
+        if (group_create_train(g_groups, &g_group_count, train_id,
+                               (int)seats_value) != 0) {
+            fprintf(stderr, "error: cannot create group: %s\n", train_id);
+            return 1;
+        }
+    } else {
+        if (coach_id == nullptr) {
+            fprintf(stderr, "error: group already exists; --coach required\n");
+            return 2;
+        }
+        if (group_add_coach(g_groups, &g_group_count, train_id,
+                            coach_id, (int)seats_value) != 0) {
+            fprintf(stderr, "error: cannot add coach: %s\n", coach_id);
+            return 1;
+        }
+    }
+
+    if (save_group_all() != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+// 处理 group del 子命令，删除车厢；删空后删除整个编组。
+int cmd_group_del(int argc, char **argv)
+{
+    const char *train_id = nullptr;
+    const char *coach_id = nullptr;
+    Group *group;
+    int i;
+
+    if (argc != 4) {
+        fprintf(stderr, "error: usage: railsys group del --train <id> "
+                        "--coach <id>\n");
+        return 2;
+    }
     for (i = 0; i < argc; i += 2) {
         if (strcmp(argv[i], "--train") == 0) {
             train_id = argv[i + 1];
@@ -405,235 +488,191 @@ int cmd_group_add(int argc, char **argv)
             return 2;
         }
     }
-
     if (train_id == nullptr || coach_id == nullptr) {
-        fprintf(stderr, "error: usage: railsys group add --train <train_id> "
-                        "--coach <coach_id>\n");
+        fprintf(stderr, "error: usage: railsys group del --train <id> "
+                        "--coach <id>\n");
         return 2;
     }
 
-    new_group = group_find(g_groups, g_group_count, train_id) == nullptr;
-    if (group_append(g_groups, g_group_count, train_id, coach_id) != 0) {
-        fprintf(stderr, "error: group storage is full\n");
+    group = group_find(g_groups, g_group_count, train_id);
+    if (group == nullptr) {
+        fprintf(stderr, "error: group not found: %s\n", train_id);
         return 1;
     }
-    if (new_group) {
-        ++g_group_count;
-    }
-    if (group_save_state(g_groups, g_group_count) != 0) {
+    if (group_find_coach(group, coach_id) == nullptr) {
+        fprintf(stderr, "error: coach not found: %s\n", coach_id);
         return 1;
     }
-
+    if (group_del_coach(g_groups, &g_group_count, train_id, coach_id) != 0) {
+        fprintf(stderr, "error: cannot delete coach: %s\n", coach_id);
+        return 1;
+    }
+    if (save_group_all() != 0) {
+        return 1;
+    }
     return 0;
 }
 
-// 从 data/state/seats.csv 恢复座席池，文件不存在时保持全空闲。
-int seat_state_load(SeatPool *pool)
+// 查找命令行指定的车次和车厢，失败时输出错误并返回 nullptr。
+static Coach *find_target_coach(const char *train_id, const char *coach_id)
 {
-    FILE *file;
-    char line[32];
-    int used_tail = -1;
-    int line_no = 0;
+    Group *group = group_find(g_groups, g_group_count, train_id);
+    Coach *coach;
 
-    seat_init(pool);
-    file = fopen(kSeatStatePath, "r");
-    if (file == nullptr) {
-        if (errno == ENOENT) {
-            return 0;
-        }
-        fprintf(stderr, "error: cannot open state file: %s\n",
-                kSeatStatePath);
-        return -1;
+    if (group == nullptr) {
+        fprintf(stderr, "error: group not found: %s\n", train_id);
+        return nullptr;
     }
-
-    while (fgets(line, sizeof(line), file) != nullptr) {
-        char *id;
-        char *extra;
-        int index = -1;
-        int previous = -1;
-        int current;
-        int i;
-
-        ++line_no;
-        id = strtok(line, "\r\n");
-        extra = strtok(nullptr, "\r\n");
-        if (id == nullptr || extra != nullptr) {
-            fclose(file);
-            fprintf(stderr, "error: bad seat state in %s at line %d\n",
-                    kSeatStatePath, line_no);
-            return -1;
-        }
-
-        for (i = 0; i < SEAT_TOTAL; ++i) {
-            if (strcmp(pool->slots[i].id, id) == 0) {
-                index = i;
-                break;
-            }
-        }
-        if (index == -1 || pool->slots[index].used != 0) {
-            fclose(file);
-            fprintf(stderr, "error: bad seat state in %s at line %d\n",
-                    kSeatStatePath, line_no);
-            return -1;
-        }
-
-        current = pool->free_head;
-        while (current != -1 && current != index) {
-            previous = current;
-            current = pool->slots[current].next;
-        }
-        if (current == -1) {
-            fclose(file);
-            fprintf(stderr, "error: bad seat state in %s at line %d\n",
-                    kSeatStatePath, line_no);
-            return -1;
-        }
-
-        if (previous == -1) {
-            pool->free_head = pool->slots[index].next;
-        } else {
-            pool->slots[previous].next = pool->slots[index].next;
-        }
-
-        pool->slots[index].used = 1;
-        pool->slots[index].next = -1;
-        if (used_tail == -1) {
-            pool->used_head = index;
-        } else {
-            pool->slots[used_tail].next = index;
-        }
-        used_tail = index;
+    coach = group_find_coach(group, coach_id);
+    if (coach == nullptr) {
+        fprintf(stderr, "error: coach not found: %s\n", coach_id);
     }
-
-    if (ferror(file)) {
-        fclose(file);
-        fprintf(stderr, "error: cannot read state file: %s\n",
-                kSeatStatePath);
-        return -1;
-    }
-    fclose(file);
-    return 0;
+    return coach;
 }
 
-// 将全部已占用座席按链表顺序写入状态文件，成功返回 0。
-int seat_state_save(const SeatPool *pool)
-{
-    FILE *file;
-    int index;
-
-    file = fopen(kSeatStatePath, "w");
-    if (file == nullptr) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kSeatStatePath);
-        return -1;
-    }
-
-    index = pool->used_head;
-    while (index != -1) {
-        if (fprintf(file, "%s\n", pool->slots[index].id) < 0) {
-            fclose(file);
-            fprintf(stderr, "error: cannot write state file: %s\n",
-                    kSeatStatePath);
-            return -1;
-        }
-        index = pool->slots[index].next;
-    }
-
-    if (fclose(file) != 0) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kSeatStatePath);
-        return -1;
-    }
-    return 0;
-}
-
-// 处理 seat alloc 子命令，从空闲链表头连续分配座席。
+// 处理 seat alloc 子命令，从指定车厢的空闲链表分配座席。
 int cmd_seat_alloc(int argc, char **argv)
 {
-    SeatPool pool;
+    const char *train_id = nullptr;
+    const char *coach_id = nullptr;
+    const char *count_text = nullptr;
     char seat_id[8];
+    Coach *coach;
     int count = 1;
     int i;
 
-    if (argc != 0) {
-        char *end = nullptr;
-        long value;
-
-        if (argc != 2 || strcmp(argv[0], "--count") != 0) {
-            fprintf(stderr,
-                    "error: usage: railsys seat alloc [--count <n>]\n");
+    if (argc % 2 != 0) {
+        fprintf(stderr, "error: usage: railsys seat alloc --train <id> "
+                        "--coach <id> [--count <n>]\n");
+        return 2;
+    }
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--coach") == 0) {
+            coach_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--count") == 0) {
+            count_text = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
             return 2;
         }
+    }
+    if (train_id == nullptr || coach_id == nullptr) {
+        fprintf(stderr, "error: usage: railsys seat alloc --train <id> "
+                        "--coach <id> [--count <n>]\n");
+        return 2;
+    }
+    if (count_text != nullptr) {
+        char *end = nullptr;
+        long value = strtol(count_text, &end, 10);
 
-        value = strtol(argv[1], &end, 10);
-        if (end == argv[1] || *end != '\0' ||
+        if (end == count_text || *end != '\0' ||
             value <= 0 || value > INT_MAX) {
             fprintf(stderr, "error: invalid value for --count: %s\n",
-                    argv[1]);
+                    count_text);
             return 2;
         }
         count = (int)value;
     }
 
-    if (seat_state_load(&pool) != 0) {
+    coach = find_target_coach(train_id, coach_id);
+    if (coach == nullptr) {
         return 1;
     }
 
     for (i = 0; i < count; ++i) {
-        if (seat_alloc(&pool, seat_id) != 0) {
+        if (seat_alloc(&coach->seats, seat_id) != 0) {
             break;
         }
         printf("allocated\t%s\n", seat_id);
     }
 
-    if (seat_state_save(&pool) != 0) {
+    if (seat_state_save(g_groups, g_group_count) != 0) {
         return 1;
     }
     return 0;
 }
 
-// 处理 seat free 子命令，释放指定座席并保存状态。
+// 处理 seat free 子命令，释放指定车厢中的座席并保存状态。
 int cmd_seat_free(int argc, char **argv)
 {
-    const char *id;
-    SeatPool pool;
+    const char *train_id = nullptr;
+    const char *coach_id = nullptr;
+    const char *seat_id = nullptr;
+    Coach *coach;
+    int i;
 
-    if (argc != 2 || strcmp(argv[0], "--id") != 0) {
-        fprintf(stderr,
-                "error: usage: railsys seat free --id <seat_id>\n");
+    if (argc != 6) {
+        fprintf(stderr, "error: usage: railsys seat free --train <id> "
+                        "--coach <id> --id <seat_id>\n");
         return 2;
     }
-    id = argv[1];
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--coach") == 0) {
+            coach_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--id") == 0) {
+            seat_id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (train_id == nullptr || coach_id == nullptr || seat_id == nullptr) {
+        fprintf(stderr, "error: usage: railsys seat free --train <id> "
+                        "--coach <id> --id <seat_id>\n");
+        return 2;
+    }
 
-    if (seat_state_load(&pool) != 0) {
+    coach = find_target_coach(train_id, coach_id);
+    if (coach == nullptr) {
         return 1;
     }
-    if (seat_free(&pool, id) != 0) {
-        fprintf(stderr, "error: seat not found: %s\n", id);
+    if (seat_free(&coach->seats, seat_id) != 0) {
+        fprintf(stderr, "error: seat not found: %s\n", seat_id);
         return 1;
     }
-    if (seat_state_save(&pool) != 0) {
+    if (seat_state_save(g_groups, g_group_count) != 0) {
         return 1;
     }
-
     return 0;
 }
 
-// 处理 seat list 子命令，只读打印全部已占用座席。
+// 处理 seat list 子命令，只读打印指定车厢的已占用座席。
 int cmd_seat_list(int argc, char **argv)
 {
-    SeatPool pool;
+    const char *train_id = nullptr;
+    const char *coach_id = nullptr;
+    Coach *coach;
+    int i;
 
-    (void)argv;
-
-    if (argc != 0) {
-        fprintf(stderr, "error: usage: railsys seat list\n");
+    if (argc != 4) {
+        fprintf(stderr, "error: usage: railsys seat list --train <id> "
+                        "--coach <id>\n");
+        return 2;
+    }
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--coach") == 0) {
+            coach_id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (train_id == nullptr || coach_id == nullptr) {
+        fprintf(stderr, "error: usage: railsys seat list --train <id> "
+                        "--coach <id>\n");
         return 2;
     }
 
-    if (seat_state_load(&pool) != 0) {
+    coach = find_target_coach(train_id, coach_id);
+    if (coach == nullptr) {
         return 1;
     }
-    seat_print(&pool);
+    seat_print(&coach->seats);
     return 0;
 }

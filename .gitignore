@@ -3,5 +3,5 @@
 *.o
 railsys
 data/*.state.csv
-data/state/groups.csv
-data/state/seats.csv
+data/state/groups/groups.csv
+data/state/seats/seats.csv

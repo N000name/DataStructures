@@ -16,6 +16,7 @@ static const Cmd kCommands[] = {
     {"train", "del", cmd_train_del, "删除车次"},
     {"group", "list", cmd_group_list, "列出全部车组"},
     {"group", "add", cmd_group_add, "新增车组"},
+    {"group", "del", cmd_group_del, "删除车厢"},
     {"seat", "alloc", cmd_seat_alloc, "分配座席"},
     {"seat", "free", cmd_seat_free, "释放座席"},
     {"seat", "list", cmd_seat_list, "列出已占用座席"},
@@ -77,13 +78,17 @@ int main(int argc, char **argv)
         group_destroy_all(g_groups, g_group_count);
         return 1;
     }
+    if (seat_state_load(g_groups, g_group_count) != 0) {
+        group_destroy_all(g_groups, g_group_count);
+        return 1;
+    }
 
     if (argc == 1) {
         print_usage();
     } else if (strcmp(argv[1], "--help") == 0) {
         print_usage();
     } else if (strcmp(argv[1], "--version") == 0) {
-        printf("0.1.0\n");
+        printf("%s\n", RAILSYS_VERSION);
     } else if (strcmp(argv[1], "tui") == 0) {
         if (argc != 2) {
             fprintf(stderr, "error: usage: railsys tui\n");
