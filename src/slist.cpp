@@ -7,9 +7,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <unistd.h>
 
 static const char kGroupStatePath[] = "data/state/groups/groups.csv";
-static const char kSeatStatePath[] = "data/state/seats/seats.csv";
+static const char kSeatDateDir[] = "data/state/seats";
+
+// 构造某日期座席文件路径，成功返回 0。
+static int build_seat_path(char *out, size_t size, const char *date)
+{
+    int written = snprintf(out, size, "%s/%s.csv", kSeatDateDir, date);
+
+    return (written > 0 && (size_t)written < size) ? 0 : -1;
+}
 
 // 将车厢或车次编号安全复制到定长字段。
 static void copy_id(char *dest, size_t size, const char *src)
@@ -256,8 +266,25 @@ void group_destroy_all(Group *groups, int n)
     }
 }
 
+// 重置所有车厢的座席池为空闲状态，保留原容量。
+void group_reset_seats(Group *groups, int n)
+{
+    int i;
+
+    for (i = 0; i < n; ++i) {
+        Coach *coach;
+
+        for (coach = groups[i].head; coach != nullptr;
+             coach = coach->next) {
+            int capacity = coach->seats.capacity;
+
+            seat_init_count(&coach->seats, capacity);
+        }
+    }
+}
+
 // 从 data/state/groups/groups.csv 装载编组，文件不存在时按空表处理。
-int group_load_state(Group *groups, int *n)
+int group_load_state(Group *groups, int *n, RailsysError *error)
 {
     FILE *file;
     char line[160];
@@ -268,8 +295,8 @@ int group_load_state(Group *groups, int *n)
         if (errno == ENOENT) {
             return 0;
         }
-        fprintf(stderr, "error: cannot open state file: %s\n",
-                kGroupStatePath);
+        railsys_error_set(error, "cannot open state file: %s",
+                          kGroupStatePath);
         return -1;
     }
 
@@ -290,8 +317,9 @@ int group_load_state(Group *groups, int *n)
         extra = strtok(nullptr, ",\r\n");
         if (train_id == nullptr || coach_id == nullptr || extra != nullptr) {
             fclose(file);
-            fprintf(stderr, "error: bad group state in %s at line %d\n",
-                    kGroupStatePath, line_no);
+            railsys_error_set(error,
+                              "bad group state in %s at line %d",
+                              kGroupStatePath, line_no);
             return -1;
         }
         if (seats_text != nullptr) {
@@ -299,8 +327,9 @@ int group_load_state(Group *groups, int *n)
             if (end == seats_text || *end != '\0' ||
                 seats_value < 1 || seats_value > SEAT_TOTAL) {
                 fclose(file);
-                fprintf(stderr, "error: bad group state in %s at line %d\n",
-                        kGroupStatePath, line_no);
+                railsys_error_set(error,
+                                  "bad group state in %s at line %d",
+                                  kGroupStatePath, line_no);
                 return -1;
             }
         }
@@ -309,7 +338,7 @@ int group_load_state(Group *groups, int *n)
         if (group == nullptr) {
             if (*n >= MAX_GROUPS) {
                 fclose(file);
-                fprintf(stderr, "error: group storage is full\n");
+                railsys_error_set(error, "group storage is full");
                 return -1;
             }
             group = &groups[*n];
@@ -320,8 +349,9 @@ int group_load_state(Group *groups, int *n)
         }
         if (group_find_coach(group, coach_id) != nullptr) {
             fclose(file);
-            fprintf(stderr, "error: bad group state in %s at line %d\n",
-                    kGroupStatePath, line_no);
+            railsys_error_set(error,
+                              "bad group state in %s at line %d",
+                              kGroupStatePath, line_no);
             return -1;
         }
 
@@ -337,8 +367,8 @@ int group_load_state(Group *groups, int *n)
 
     if (ferror(file)) {
         fclose(file);
-        fprintf(stderr, "error: cannot read state file: %s\n",
-                kGroupStatePath);
+        railsys_error_set(error, "cannot read state file: %s",
+                          kGroupStatePath);
         return -1;
     }
     fclose(file);
@@ -346,15 +376,15 @@ int group_load_state(Group *groups, int *n)
 }
 
 // 将全部编组重写到 data/state/groups/groups.csv。
-int group_save_state(Group *groups, int n)
+int group_save_state(Group *groups, int n, RailsysError *error)
 {
     FILE *file;
     int i;
 
     file = fopen(kGroupStatePath, "w");
     if (file == nullptr) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kGroupStatePath);
+        railsys_error_set(error, "cannot write state file: %s",
+                          kGroupStatePath);
         return -1;
     }
 
@@ -366,35 +396,41 @@ int group_save_state(Group *groups, int n)
             if (fprintf(file, "%s,%s,%d\n", groups[i].train_id,
                         coach->id, coach->seats.capacity) < 0) {
                 fclose(file);
-                fprintf(stderr, "error: cannot write state file: %s\n",
-                        kGroupStatePath);
+                railsys_error_set(error,
+                                  "cannot write state file: %s",
+                                  kGroupStatePath);
                 return -1;
             }
         }
     }
 
     if (fclose(file) != 0) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kGroupStatePath);
+        railsys_error_set(error, "cannot write state file: %s",
+                          kGroupStatePath);
         return -1;
     }
     return 0;
 }
 
 // 从 data/state/seats/seats.csv 恢复每节车厢的座席占用状态。
-int seat_state_load(Group *groups, int n)
+int seat_state_load(Group *groups, int n, const char *date,
+                    RailsysError *error)
 {
     FILE *file;
+    char path[512];
     char line[160];
     int line_no = 0;
 
-    file = fopen(kSeatStatePath, "r");
+    if (build_seat_path(path, sizeof(path), date) != 0) {
+        railsys_error_set(error, "seat date path is too long");
+        return -1;
+    }
+    file = fopen(path, "r");
     if (file == nullptr) {
         if (errno == ENOENT) {
             return 0;
         }
-        fprintf(stderr, "error: cannot open state file: %s\n",
-                kSeatStatePath);
+        railsys_error_set(error, "cannot open state file: %s", path);
         return -1;
     }
 
@@ -414,8 +450,9 @@ int seat_state_load(Group *groups, int n)
         if (train_id == nullptr || coach_id == nullptr ||
             seat_id == nullptr || extra != nullptr) {
             fclose(file);
-            fprintf(stderr, "error: bad seat state in %s at line %d\n",
-                    kSeatStatePath, line_no);
+            railsys_error_set(error,
+                              "bad seat state in %s at line %d",
+                              path, line_no);
             return -1;
         }
 
@@ -423,32 +460,37 @@ int seat_state_load(Group *groups, int n)
         coach = group_find_coach(group, coach_id);
         if (coach == nullptr || seat_mark_used(&coach->seats, seat_id) != 0) {
             fclose(file);
-            fprintf(stderr, "error: bad seat state in %s at line %d\n",
-                    kSeatStatePath, line_no);
+            railsys_error_set(error,
+                              "bad seat state in %s at line %d",
+                              path, line_no);
             return -1;
         }
     }
 
     if (ferror(file)) {
         fclose(file);
-        fprintf(stderr, "error: cannot read state file: %s\n",
-                kSeatStatePath);
+        railsys_error_set(error, "cannot read state file: %s", path);
         return -1;
     }
     fclose(file);
     return 0;
 }
 
-// 将每节车厢的座席占用状态重写到 data/state/seats/seats.csv。
-int seat_state_save(const Group *groups, int n)
+// 将每节车厢的座席占用状态写入指定日期的座席文件。
+int seat_state_save(const Group *groups, int n, const char *date,
+                    RailsysError *error)
 {
     FILE *file;
+    char path[512];
     int i;
 
-    file = fopen(kSeatStatePath, "w");
+    if (build_seat_path(path, sizeof(path), date) != 0) {
+        railsys_error_set(error, "seat date path is too long");
+        return -1;
+    }
+    file = fopen(path, "w");
     if (file == nullptr) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kSeatStatePath);
+        railsys_error_set(error, "cannot write state file: %s", path);
         return -1;
     }
 
@@ -465,9 +507,8 @@ int seat_state_save(const Group *groups, int n)
                                 coach->id,
                                 coach->seats.slots[j].id) < 0) {
                         fclose(file);
-                        fprintf(stderr,
-                                "error: cannot write state file: %s\n",
-                                kSeatStatePath);
+                        railsys_error_set(
+                            error, "cannot write state file: %s", path);
                         return -1;
                     }
                 }
@@ -476,9 +517,101 @@ int seat_state_save(const Group *groups, int n)
     }
 
     if (fclose(file) != 0) {
-        fprintf(stderr, "error: cannot write state file: %s\n",
-                kSeatStatePath);
+        railsys_error_set(error, "cannot write state file: %s", path);
         return -1;
     }
+    return 0;
+}
+
+// 清除所有日期文件中指定车次/车厢的座席记录。
+int seat_state_purge_coach(const char *train_id, const char *coach_id,
+                           RailsysError *error)
+{
+    DIR *directory;
+    struct dirent *entry;
+
+    directory = opendir(kSeatDateDir);
+    if (directory == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open state directory: %s",
+                          kSeatDateDir);
+        return -1;
+    }
+    while ((entry = readdir(directory)) != nullptr) {
+        char source_path[512];
+        char temp_path[520];
+        char line[160];
+        FILE *source;
+        FILE *target;
+        size_t name_length;
+
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        name_length = strlen(entry->d_name);
+        if (name_length != 14 ||
+            strcmp(entry->d_name + 10, ".csv") != 0) {
+            continue;
+        }
+        if (snprintf(source_path, sizeof(source_path), "%s/%s",
+                     kSeatDateDir, entry->d_name) >=
+            (int)sizeof(source_path) ||
+            snprintf(temp_path, sizeof(temp_path), "%s.tmp",
+                     source_path) >= (int)sizeof(temp_path)) {
+            closedir(directory);
+            railsys_error_set(error, "seat state path is too long");
+            return -1;
+        }
+        source = fopen(source_path, "r");
+        if (source == nullptr) {
+            closedir(directory);
+            railsys_error_set(error, "cannot open state file: %s",
+                              source_path);
+            return -1;
+        }
+        target = fopen(temp_path, "w");
+        if (target == nullptr) {
+            fclose(source);
+            closedir(directory);
+            railsys_error_set(error, "cannot write state file: %s",
+                              temp_path);
+            return -1;
+        }
+
+        while (fgets(line, sizeof(line), source) != nullptr) {
+            char copy[160];
+            char *entry_train;
+            char *entry_coach;
+
+            snprintf(copy, sizeof(copy), "%s", line);
+            entry_train = strtok(line, ",\r\n");
+            entry_coach = strtok(nullptr, ",\r\n");
+            if (entry_train != nullptr && entry_coach != nullptr &&
+                strcmp(entry_train, train_id) == 0 &&
+                strcmp(entry_coach, coach_id) == 0) {
+                continue;
+            }
+            if (fputs(copy, target) == EOF) {
+                fclose(source);
+                fclose(target);
+                unlink(temp_path);
+                closedir(directory);
+                railsys_error_set(error, "cannot write state file: %s",
+                                  temp_path);
+                return -1;
+            }
+        }
+        fclose(source);
+        if (fclose(target) != 0 || rename(temp_path, source_path) != 0) {
+            unlink(temp_path);
+            closedir(directory);
+            railsys_error_set(error, "cannot replace state file: %s",
+                              source_path);
+            return -1;
+        }
+    }
+    closedir(directory);
     return 0;
 }

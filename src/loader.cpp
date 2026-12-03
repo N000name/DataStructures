@@ -44,7 +44,8 @@ static void strip_line_end(char *line)
 
 // 按列名查找每个必需列在表头中的下标，成功返回 0。
 static int map_header(char *header, const char *path,
-                      int *column, int *field_count)
+                      int *column, int *field_count,
+                      RailsysError *error)
 {
     char *token;
     int i;
@@ -67,7 +68,7 @@ static int map_header(char *header, const char *path,
 
     for (i = 0; i < COL_COUNT; ++i) {
         if (column[i] < 0) {
-            fprintf(stderr, "error: bad header in %s\n", path);
+            railsys_error_set(error, "bad header in %s", path);
             return -1;
         }
     }
@@ -88,7 +89,8 @@ static void copy_field(char *dest, size_t size, const char *src)
 }
 
 // 从 CSV 文件装载车次，成功返回 0，失败返回 -1。
-int load_trains(const char *path, Train *out, int max, int *count)
+int load_trains(const char *path, Train *out, int max, int *count,
+                RailsysError *error)
 {
     FILE *file;
     char header[LINE_SIZE];
@@ -101,17 +103,17 @@ int load_trains(const char *path, Train *out, int max, int *count)
     *count = 0;
     file = fopen(path, "r");
     if (file == nullptr) {
-        fprintf(stderr, "error: cannot open data file: %s\n", path);
+        railsys_error_set(error, "cannot open data file: %s", path);
         return -1;
     }
 
     if (fgets(header, sizeof(header), file) == nullptr) {
         fclose(file);
-        fprintf(stderr, "error: bad header in %s\n", path);
+        railsys_error_set(error, "bad header in %s", path);
         return -1;
     }
     strip_line_end(header);
-    if (map_header(header, path, column, &header_fields) != 0) {
+    if (map_header(header, path, column, &header_fields, error) != 0) {
         fclose(file);
         return -1;
     }
@@ -140,14 +142,14 @@ int load_trains(const char *path, Train *out, int max, int *count)
 
         if (field_count != header_fields) {
             fclose(file);
-            fprintf(stderr, "error: line %d has %d fields\n",
-                    line_no, field_count);
+            railsys_error_set(error, "line %d has %d fields",
+                              line_no, field_count);
             return -1;
         }
 
         if (*count >= max) {
             fclose(file);
-            fprintf(stderr, "error: too many trains in %s\n", path);
+            railsys_error_set(error, "too many trains in %s", path);
             return -1;
         }
 
@@ -155,7 +157,8 @@ int load_trains(const char *path, Train *out, int max, int *count)
         if (end == values[COL_SEATS] || *end != '\0' ||
             seats < 0 || seats > INT_MAX) {
             fclose(file);
-            fprintf(stderr, "error: line %d has invalid seats\n", line_no);
+            railsys_error_set(error, "line %d has invalid seats",
+                              line_no);
             return -1;
         }
 

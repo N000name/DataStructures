@@ -1,7 +1,13 @@
 # .gitignore - 忽略编译产物与运行时状态
 
 *.o
+*.a
 railsys
+railsys_asan
+tests/test_core
+tests/.tmp*
 data/*.state.csv
 data/state/groups/groups.csv
 data/state/seats/seats.csv
+data/state/trains/*.csv
+data/state/seats/*.csv

@@ -1,24 +1,42 @@
-# Makefile - railsys 构建、清理与 AddressSanitizer 构建
+# Makefile - railsys 核心库、CLI/TUI、测试与 AddressSanitizer 构建
 
 CXX := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -Iinclude
 
-SRCS := $(shell find src -name '*.cpp')
-OBJS := $(SRCS:.cpp=.o)
+CORE_SRCS := src/loader.cpp src/seqlist.cpp src/slist.cpp \
+             src/static_list.cpp src/date.cpp src/state.cpp src/services.cpp
+APP_SRCS := src/main.cpp src/cmds.cpp src/tui.cpp
+
+CORE_OBJS := $(CORE_SRCS:.cpp=.o)
+APP_OBJS := $(APP_SRCS:.cpp=.o)
+CORE_LIB := librailsys_core.a
 TARGET := railsys
 
-.PHONY: all clean asan
+TEST_BIN := tests/test_core
+
+.PHONY: all clean asan test
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CXX) $(CXXFLAGS) $(OBJS) -o $(TARGET)
+$(CORE_LIB): $(CORE_OBJS)
+	ar rcs $@ $(CORE_OBJS)
+
+$(TARGET): $(APP_OBJS) $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $(APP_OBJS) $(CORE_LIB) -o $(TARGET)
 
 src/%.o: src/%.cpp include/railsys.hpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(TEST_BIN): tests/test_core.cpp $(CORE_LIB)
+	$(CXX) $(CXXFLAGS) $< $(CORE_LIB) -o $@
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(CORE_OBJS) $(APP_OBJS) $(CORE_LIB) $(TEST_BIN) \
+		$(TARGET) railsys_asan
 
 asan:
-	$(CXX) $(CXXFLAGS) -fsanitize=address -g $(SRCS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) -fsanitize=address -g \
+		$(CORE_SRCS) $(APP_SRCS) -o railsys_asan
