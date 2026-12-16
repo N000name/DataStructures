@@ -53,8 +53,67 @@ static int write_seed_file(void)
         return -1;
     }
     if (fprintf(file,
-                "id,from,to,depart,arrive,seats\n"
-                "G1,杭州西,湖州南浔,09:00,09:31,900\n") < 0) {
+                "id,current_station\n"
+                "G1,杭州西\n") < 0) {
+        fclose(file);
+        return -1;
+    }
+    return fclose(file) == 0 ? 0 : -1;
+}
+
+// 写入测试用的最小站点文件。
+static int write_station_file(void)
+{
+    FILE *file = fopen("data/stations.csv", "w");
+
+    if (file == nullptr) {
+        fprintf(stderr, "cannot write test stations\n");
+        return -1;
+    }
+    if (fprintf(file,
+                "city,station\n"
+                "杭州,杭州西\n"
+                "湖州,湖州南浔\n"
+                "天津,天津\n"
+                "北京,北京\n") < 0) {
+        fclose(file);
+        return -1;
+    }
+    return fclose(file) == 0 ? 0 : -1;
+}
+
+// 写入测试用的最小车厢类型文件。
+static int write_coach_type_file(void)
+{
+    FILE *file = fopen("data/coach_types.csv", "w");
+
+    if (file == nullptr) {
+        fprintf(stderr, "cannot write test coach types\n");
+        return -1;
+    }
+    if (fprintf(file,
+                "type_id,type_name,class,sleeper,"
+                "seats_per_row_min,seats_per_row_max,rows,"
+                "row_parity,capacity,aisle_after,row_separator\n"
+                "second_seat,二等座车,second,0,5,5,12,all,60,3,0\n") < 0) {
+        fclose(file);
+        return -1;
+    }
+    return fclose(file) == 0 ? 0 : -1;
+}
+
+// 写入测试用的编组模板文件。
+static int write_formation_template_file(void)
+{
+    FILE *file = fopen("data/formation_templates.csv", "w");
+
+    if (file == nullptr) {
+        fprintf(stderr, "cannot write test templates\n");
+        return -1;
+    }
+    if (fprintf(file,
+                "template_id,template_name,types\n"
+                "tiny,测试短编组,second_seat|second_seat\n") < 0) {
         fclose(file);
         return -1;
     }
@@ -157,38 +216,101 @@ static void test_groups_and_seats(void)
 
     railsys_state_init(&state);
     CHECK(state.group_count == 0);
-    CHECK(group_create_train(state.groups, &state.group_count,
-                             "G1", 10) == 0);
-    CHECK(state.group_count == 1);
-    group = group_find(state.groups, state.group_count, "G1");
-    CHECK(group != nullptr);
-    CHECK(group != nullptr && strcmp(group->head->id, "C1") == 0);
-    CHECK(group != nullptr && group->head->seats.capacity == 10);
-    CHECK(group_add_coach(state.groups, &state.group_count,
-                          "G1", "C2", 20) == 0);
-    coach = group_find_coach(group, "C2");
-    CHECK(coach != nullptr);
-    CHECK(coach != nullptr && coach->seats.capacity == 20);
+    {
+        CoachTypeList types;
+        CoachType type;
 
-    for (i = 0; i < 10; ++i) {
+        memset(&types, 0, sizeof(types));
+        memset(&type, 0, sizeof(type));
+        strcpy(type.id, "second_seat");
+        strcpy(type.name, "二等座车");
+        type.columns = 5;
+        type.rows = 12;
+        type.capacity = 60;
+        types.data[0] = type;
+        types.length = 1;
+        CHECK(group_create_train(state.groups, &state.group_count,
+                                 "G1", "second_seat", &types) == 0);
+        CHECK(state.group_count == 1);
+        group = group_find(state.groups, state.group_count, "G1");
+        CHECK(group != nullptr);
+        CHECK(group != nullptr && strcmp(group->head->id, "1号车") == 0);
+        CHECK(group != nullptr && group->head->seats.capacity == 60);
+        CHECK(group_add_coach(state.groups, &state.group_count,
+                              "G1", "2号车", "second_seat",
+                              &types) == 0);
+    }
+    coach = group_find_coach(group, "2号车");
+    CHECK(coach != nullptr);
+    CHECK(coach != nullptr && coach->seats.capacity == 60);
+
+    for (i = 0; i < 60; ++i) {
         CHECK(seat_alloc(&group->head->seats, id) == 0);
     }
     CHECK(seat_alloc(&group->head->seats, id) == -1);
-    CHECK(count_used_seats(&group->head->seats) == 10);
-    CHECK(seat_free(&group->head->seats, "S05") == 0);
-    CHECK(count_used_seats(&group->head->seats) == 9);
+    CHECK(count_used_seats(&group->head->seats) == 60);
+    CHECK(seat_free(&group->head->seats, "1E") == 0);
+    CHECK(count_used_seats(&group->head->seats) == 59);
     CHECK(seat_alloc(&group->head->seats, id) == 0);
-    CHECK(strcmp(id, "S05") == 0);
+    CHECK(strcmp(id, "1E") == 0);
 
     CHECK(seat_alloc(&coach->seats, id) == 0);
-    CHECK(strcmp(id, "S01") == 0);
+    CHECK(strcmp(id, "1A") == 0);
+
+    {
+        SeatPool full;
+
+        seat_init_count(&full, 60);
+        CHECK(full.capacity == 60);
+        CHECK(strcmp(full.slots[0].id, "1A") == 0);
+        CHECK(strcmp(full.slots[4].id, "1E") == 0);
+        CHECK(strcmp(full.slots[5].id, "2A") == 0);
+        CHECK(strcmp(full.slots[59].id, "12E") == 0);
+    }
+    {
+        SeatPool business;
+
+        seat_init_layout(&business, 3, 2, 5);
+        CHECK(business.capacity == 5);
+        CHECK(business.columns == 3);
+        CHECK(business.rows == 2);
+        CHECK(strcmp(business.slots[0].id, "1A") == 0);
+        CHECK(strcmp(business.slots[2].id, "1C") == 0);
+        CHECK(strcmp(business.slots[3].id, "2A") == 0);
+        CHECK(strcmp(business.slots[4].id, "2B") == 0);
+    }
+    {
+        SeatPool first;
+
+        seat_init_layout(&first, 4, 13, 52);
+        CHECK(first.slots[0].id[0] == '1' && first.slots[0].id[1] == 'A');
+        CHECK(strcmp(first.slots[3].id, "1D") == 0);
+        CHECK(strcmp(first.slots[4].id, "2A") == 0);
+        CHECK(strcmp(first.slots[51].id, "13D") == 0);
+    }
+    {
+        SeatPool second_sleeper;
+
+        seat_init_layout(&second_sleeper, 3, 22, 66);
+        CHECK(strcmp(second_sleeper.slots[2].id, "1C") == 0);
+        CHECK(strcmp(second_sleeper.slots[3].id, "2A") == 0);
+        CHECK(strcmp(second_sleeper.slots[65].id, "22C") == 0);
+    }
+    {
+        SeatPool first_sleeper;
+
+        seat_init_layout(&first_sleeper, 2, 16, 32);
+        CHECK(strcmp(first_sleeper.slots[1].id, "1B") == 0);
+        CHECK(strcmp(first_sleeper.slots[2].id, "2A") == 0);
+        CHECK(strcmp(first_sleeper.slots[31].id, "16B") == 0);
+    }
 
     CHECK(group_del_coach(state.groups, &state.group_count,
-                          "G1", "C1") == 0);
+                          "G1", "1号车") == 0);
     CHECK(state.group_count == 1);
-    CHECK(strcmp(state.groups[0].head->id, "C2") == 0);
+    CHECK(strcmp(state.groups[0].head->id, "2号车") == 0);
     CHECK(group_del_coach(state.groups, &state.group_count,
-                          "G1", "C2") == 0);
+                          "G1", "2号车") == 0);
     CHECK(state.group_count == 0);
     CHECK(group_find(state.groups, state.group_count, "G1") == nullptr);
     railsys_state_destroy(&state);
@@ -221,11 +343,33 @@ static void test_services_and_persistence(void)
 
     railsys_state_init(&first);
     CHECK(railsys_state_load_date(&first, today, &error) == 0);
-    CHECK(first.trains.length == 1);
+    CHECK(first.templates.length == 1);
+    CHECK(first.formation_templates.length == 1);
+    CHECK(strcmp(first.formation_templates.data[0].id, "tiny") == 0);
+    CHECK(first.formation_templates.data[0].coach_count == 2);
+    CHECK(first.stations.length == 4);
+    CHECK(station_find(&first.stations, "杭州西") != nullptr);
+    CHECK(station_find(&first.stations, "不存在") == nullptr);
+    CHECK(strcmp(first.templates.data[0].current_station, "杭州西") == 0);
+    CHECK(first.templates.data[0].from[0] == '\0');
+    CHECK(first.trains.length == 0);
     service_train_seat_stats(&first, "G1", &stats);
     CHECK(stats.total == 0);
     CHECK(stats.occupied == 0);
     CHECK(stats.free == 0);
+
+    memset(&train, 0, sizeof(train));
+    strcpy(train.id, first.templates.data[0].id);
+    strcpy(train.current_station,
+           first.templates.data[0].current_station);
+    strcpy(train.from, "杭州西");
+    strcpy(train.to, "湖州南浔");
+    strcpy(train.depart, "09:00");
+    strcpy(train.arrive, "09:31");
+    CHECK(service_train_add(&first, &train, &error) == 0);
+    CHECK(first.trains.length == 1);
+    CHECK(service_train_add(&first, &train, &error) == -1);
+    CHECK(strstr(error.message, "already exists") != nullptr);
 
     memset(&train, 0, sizeof(train));
     strcpy(train.id, "G9");
@@ -233,80 +377,109 @@ static void test_services_and_persistence(void)
     strcpy(train.to, "北京");
     strcpy(train.depart, "09:00");
     strcpy(train.arrive, "10:00");
-    train.seats = 800;
+    strcpy(train.current_station, "北京");
+    CHECK(service_train_add(&first, &train, &error) == -1);
+    CHECK(strstr(error.message, "must equal") != nullptr);
+    strcpy(train.current_station, "天津");
     CHECK(service_train_add(&first, &train, &error) == 0);
     CHECK(first.trains.length == 2);
 
-    CHECK(service_group_create(&first, "G1", 10, &error) == 0);
-    CHECK(service_group_add_coach(&first, "G1", "C2", 20,
-                                  &error) == 0);
-    CHECK(service_seat_alloc(&first, "G1", "C1", 3, ids, SEAT_TOTAL,
+    CHECK(service_group_create(&first, "G1", "second_seat", &error) == 0);
+    CHECK(service_group_add_coach(&first, "G1", "2号车", "second_seat", &error) == 0);
+    CHECK(service_seat_alloc(&first, "G1", "1号车", 3, ids, SEAT_TOTAL,
                              &allocated, &error) == 0);
     CHECK(allocated == 3);
-    CHECK(service_seat_free(&first, "G1", "C1", "S02", &error) == 0);
+    CHECK(service_seat_free(&first, "G1", "1号车", "1B", &error) == 0);
     service_train_seat_stats(&first, "G1", &stats);
-    CHECK(stats.total == 30);
+    CHECK(stats.total == 120);
     CHECK(stats.occupied == 2);
-    CHECK(stats.free == 28);
+    CHECK(stats.free == 118);
 
     railsys_state_init(&second);
     CHECK(railsys_state_load_date(&second, today, &error) == 0);
+    CHECK(second.templates.length == 1);
     CHECK(second.trains.length == 2);
     CHECK(second.group_count == 1);
     group = group_find(second.groups, second.group_count, "G1");
     CHECK(group != nullptr);
-    CHECK(group != nullptr && group_find_coach(group, "C1") != nullptr);
-    CHECK(group != nullptr && group_find_coach(group, "C2") != nullptr);
+    CHECK(group != nullptr && group_find_coach(group, "1号车") != nullptr);
+    CHECK(group != nullptr && group_find_coach(group, "2号车") != nullptr);
     CHECK(group != nullptr &&
-          group_find_coach(group, "C1")->seats.capacity == 10);
+          group_find_coach(group, "1号车")->seats.capacity == 60);
     CHECK(group != nullptr &&
-          group_find_coach(group, "C2")->seats.capacity == 20);
+          group_find_coach(group, "2号车")->seats.capacity == 60);
     CHECK(group != nullptr &&
-          count_used_seats(&group_find_coach(group, "C1")->seats) == 2);
+          count_used_seats(&group_find_coach(group, "1号车")->seats) == 2);
     service_train_seat_stats(&second, "G1", &stats);
-    CHECK(stats.total == 30);
+    CHECK(stats.total == 120);
     CHECK(stats.occupied == 2);
-    CHECK(stats.free == 28);
+    CHECK(stats.free == 118);
+
+    CHECK(service_seat_alloc_selected(&second, "G1", "1号车", "2A",
+                                      &error) == 0);
+    CHECK(count_used_seats(&group_find_coach(group, "1号车")->seats) == 3);
+    CHECK(service_seat_alloc_selected(&second, "G1", "1号车", "2A",
+                                      &error) == -1);
+    CHECK(service_seat_alloc_selected(&second, "G1", "1号车", "13A",
+                                      &error) == -1);
+    CHECK(service_seat_free(&second, "G1", "1号车", "2A", &error) == 0);
+    CHECK(count_used_seats(&group_find_coach(group, "1号车")->seats) == 2);
 
     CHECK(railsys_state_switch_date(&second, tomorrow, &error) == 0);
-    CHECK(second.trains.length == 1);
+    CHECK(second.templates.length == 1);
+    CHECK(second.trains.length == 0);
     CHECK(second.group_count == 1);
     group = group_find(second.groups, second.group_count, "G1");
     CHECK(group != nullptr &&
-          count_used_seats(&group_find_coach(group, "C1")->seats) == 0);
-    CHECK(service_seat_alloc(&second, "G1", "C1", 2, ids, SEAT_TOTAL,
+          count_used_seats(&group_find_coach(group, "1号车")->seats) == 0);
+    CHECK(service_seat_alloc(&second, "G1", "1号车", 2, ids, SEAT_TOTAL,
+                             &allocated, &error) == -1);
+    CHECK(strstr(error.message, "not created") != nullptr);
+    memset(&train, 0, sizeof(train));
+    strcpy(train.id, second.templates.data[0].id);
+    strcpy(train.current_station,
+           second.templates.data[0].current_station);
+    strcpy(train.from, "杭州西");
+    strcpy(train.to, "湖州南浔");
+    strcpy(train.depart, "09:00");
+    strcpy(train.arrive, "09:31");
+    CHECK(service_train_add(&second, &train, &error) == 0);
+    CHECK(service_seat_alloc(&second, "G1", "1号车", 2, ids, SEAT_TOTAL,
                              &allocated, &error) == 0);
     CHECK(allocated == 2);
     service_train_seat_stats(&second, "G1", &stats);
-    CHECK(stats.total == 30);
+    CHECK(stats.total == 120);
     CHECK(stats.occupied == 2);
-    CHECK(stats.free == 28);
+    CHECK(stats.free == 118);
 
     CHECK(railsys_state_switch_date(&second, yesterday, &error) == 0);
     CHECK(service_train_add(&second, &train, &error) == -1);
     CHECK(strstr(error.message, "read-only") != nullptr);
-    CHECK(service_seat_alloc(&second, "G1", "C1", 1, ids, SEAT_TOTAL,
+    CHECK(service_seat_alloc(&second, "G1", "1号车", 1, ids, SEAT_TOTAL,
                              &allocated, &error) == -1);
+    CHECK(strstr(error.message, "read-only") != nullptr);
+    CHECK(service_seat_alloc_selected(&second, "G1", "1号车", "1A",
+                                      &error) == -1);
     CHECK(strstr(error.message, "read-only") != nullptr);
 
     CHECK(railsys_state_switch_date(&second, today, &error) == 0);
     CHECK(second.trains.length == 2);
     group = group_find(second.groups, second.group_count, "G1");
     CHECK(group != nullptr &&
-          count_used_seats(&group_find_coach(group, "C1")->seats) == 2);
+          count_used_seats(&group_find_coach(group, "1号车")->seats) == 2);
 
     snprintf(path, sizeof(path), "data/state/trains/%s.csv", old_date);
     file = fopen(path, "w");
     CHECK(file != nullptr);
     if (file != nullptr) {
-        fputs("id,from,to,depart,arrive,seats\n", file);
+        fputs("id,from,to,depart,arrive\n", file);
         fclose(file);
     }
     snprintf(path, sizeof(path), "data/state/trains/%s.csv", edge_date);
     file = fopen(path, "w");
     CHECK(file != nullptr);
     if (file != nullptr) {
-        fputs("id,from,to,depart,arrive,seats\n", file);
+        fputs("id,from,to,depart,arrive\n", file);
         fclose(file);
     }
     CHECK(railsys_state_switch_date(&second, today, &error) == 0);
@@ -315,14 +488,16 @@ static void test_services_and_persistence(void)
     snprintf(path, sizeof(path), "data/state/trains/%s.csv", edge_date);
     CHECK(access(path, F_OK) == 0);
 
-    CHECK(service_group_create(&second, "G1", 61, &error) == -1);
+    CHECK(service_group_create(&second, "G1", "second_seat", &error) == -1);
     CHECK(error.message[0] != '\0');
-    CHECK(service_seat_alloc(&second, "NO", "C1", 1, ids, SEAT_TOTAL,
+    CHECK(service_group_create(&second, "NO", "second_seat", &error) == -1);
+    CHECK(strstr(error.message, "not created") != nullptr);
+    CHECK(service_seat_alloc(&second, "NO", "1号车", 1, ids, SEAT_TOTAL,
                              &allocated, &error) == -1);
     CHECK(error.message[0] != '\0');
-    CHECK(service_group_del_coach(&second, "G1", "C2", &error) == 0);
+    CHECK(service_group_del_coach(&second, "G1", "2号车", &error) == 0);
     CHECK(second.group_count == 1);
-    CHECK(service_group_del_coach(&second, "G1", "C1", &error) == 0);
+    CHECK(service_group_del_coach(&second, "G1", "1号车", &error) == 0);
     CHECK(second.group_count == 0);
     service_train_seat_stats(&second, "G1", &stats);
     CHECK(stats.total == 0);
@@ -407,7 +582,9 @@ int main(void)
         ensure_dir("data/state") != 0 ||
         ensure_dir("data/state/groups") != 0 ||
         ensure_dir("data/state/seats") != 0 ||
-        write_seed_file() != 0) {
+        write_seed_file() != 0 || write_station_file() != 0 ||
+        write_coach_type_file() != 0 ||
+        write_formation_template_file() != 0) {
         cleanup_temp(original_cwd, template_path);
         return 1;
     }

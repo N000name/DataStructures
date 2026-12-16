@@ -12,6 +12,7 @@ static const Cmd kCommands[] = {
     {"train", "del", cmd_train_del, "删除车次"},
     {"group", "list", cmd_group_list, "列出全部车组"},
     {"group", "add", cmd_group_add, "新增车组"},
+    {"group", "update", cmd_group_update, "修改车厢类型"},
     {"group", "del", cmd_group_del, "删除车厢"},
     {"seat", "alloc", cmd_seat_alloc, "分配座席"},
     {"seat", "free", cmd_seat_free, "释放座席"},
@@ -38,12 +39,43 @@ static void print_usage(void)
     printf("\n筛选选项 (train list):\n");
     printf("  --from 站名\t只显示从该站出发的车次\n");
     printf("  --to 站名\t只显示到达该站的车次\n");
+    printf("\n编组说明:\n");
+    printf("  添加车厢时用 ↑/↓ 选择类型；类型定义见 data/coach_types.csv\n");
+    printf("  CLI 可用 --type business/first_seat/second_seat/...\n");
+    printf("  自定义编组为栈结构，车厢自动编号为 1号车、2号车...\n");
+    printf("  group add 省略 --coach 时自动入栈；D 键出栈\n");
     printf("\n全局选项:\n");
     printf("  --date YYYY-MM-DD\t指定运行日期，缺省为今天\n");
     printf("  --help\t显示本帮助\n");
     printf("  --version\t显示版本号\n");
     printf("\n交互界面:\n");
     printf("  railsys tui\t进入全屏终端界面\n");
+    printf("  Tab/q/Esc\t\t下一页/上一页/退出\n");
+    printf("  [ / ]\t\t前一天/后一天\n");
+    printf("  Y / H\t\t输入日期/回到今天\n");
+    printf("\nTUI 页面:\n");
+    printf("  Tab\t\t切换到下一页\n");
+    printf("  q\t\t返回上一页（与 Tab 相反）\n");
+    printf("  车次页\t选择、修改、删除；F 分项筛选（空项跳过）\n");
+    printf("  创建页\tEnter 方向键选终点与时间；起点=当前站\n");
+    printf("  站点页\t查看 83 个浙江站点及其城市\n");
+    printf("  编组页\tA 选车建组（模板/自定义）；Enter 座席；q 返回；Esc 退出\n");
+
+    printf("\n车次站点规则:\n");
+    printf("  起点和终点必须在 data/stations.csv 中\n");
+    printf("  当前站必须等于起点；train add 缺省时自动取起点\n");
+
+    printf("\nTUI 时间系统:\n");
+    printf("  T\t\t调整时间，输入 +1h、-30m、+10s\n");
+    printf("  R\t\t在调整提示中输入 R，读取本机现实时间\n");
+    printf("  日期后始终显示 HH:MM:SS，并每秒刷新\n");
+
+    printf("\nTUI 座席子页:\n");
+    printf("  方向键\t选择座席（按当前列数移动）\n");
+    printf("  A\t\t分配当前选中的空闲座席\n");
+    printf("  M\t\t从空闲链表按顺序批量分配\n");
+    printf("  F\t\t释放当前选中的已占用座席\n");
+    printf("  q\t\t返回编组页；Esc 退出 TUI\n");
 }
 
 // 按 noun/action 查找并执行子命令；未找到时返回用法错误。

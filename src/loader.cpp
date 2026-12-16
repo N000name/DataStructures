@@ -2,10 +2,10 @@
 
 #include "railsys.hpp"
 
-#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 
 #define LINE_SIZE 1024
@@ -17,7 +17,7 @@ enum {
     COL_TO,
     COL_DEPART,
     COL_ARRIVE,
-    COL_SEATS,
+    COL_CURRENT,
     COL_COUNT
 };
 
@@ -27,7 +27,7 @@ static const char *const kColumnNames[COL_COUNT] = {
     "to",
     "depart",
     "arrive",
-    "seats"
+    "current_station"
 };
 
 // 去掉行尾的换行符和回车符。
@@ -121,8 +121,6 @@ int load_trains(const char *path, Train *out, int max, int *count,
     while (fgets(line, sizeof(line), file) != nullptr) {
         char *values[COL_COUNT] = {nullptr};
         char *token;
-        char *end;
-        long seats;
         int field_count = 0;
         Train train;
 
@@ -153,21 +151,13 @@ int load_trains(const char *path, Train *out, int max, int *count,
             return -1;
         }
 
-        seats = strtol(values[COL_SEATS], &end, 10);
-        if (end == values[COL_SEATS] || *end != '\0' ||
-            seats < 0 || seats > INT_MAX) {
-            fclose(file);
-            railsys_error_set(error, "line %d has invalid seats",
-                              line_no);
-            return -1;
-        }
-
         copy_field(train.id, sizeof(train.id), values[COL_ID]);
         copy_field(train.from, sizeof(train.from), values[COL_FROM]);
         copy_field(train.to, sizeof(train.to), values[COL_TO]);
         copy_field(train.depart, sizeof(train.depart), values[COL_DEPART]);
         copy_field(train.arrive, sizeof(train.arrive), values[COL_ARRIVE]);
-        train.seats = (int)seats;
+        copy_field(train.current_station,
+                   sizeof(train.current_station), values[COL_CURRENT]);
 
         out[*count] = train;
         ++(*count);
@@ -180,4 +170,267 @@ int load_trains(const char *path, Train *out, int max, int *count,
 // 初始化数据加载模块；本阶段保留空实现。
 void loader_init(void)
 {
+}
+// 从 CSV 文件装载站点总表，成功返回 0。
+int load_stations(const char *path, StationList *out, RailsysError *error)
+{
+    FILE *file;
+    char line[256];
+    int line_no = 0;
+
+    out->length = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot open data file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad station header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *city;
+        char *station;
+        char *extra;
+
+        ++line_no;
+        city = strtok(line, ",\r\n");
+        station = strtok(nullptr, ",\r\n");
+        extra = strtok(nullptr, ",\r\n");
+        if (city == nullptr || station == nullptr || extra != nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad station line %d in %s",
+                              line_no + 1, path);
+            return -1;
+        }
+        if (out->length >= MAX_STATIONS) {
+            fclose(file);
+            railsys_error_set(error, "too many stations in %s", path);
+            return -1;
+        }
+        copy_field(out->data[out->length].city,
+                   sizeof(out->data[out->length].city), city);
+        copy_field(out->data[out->length].station,
+                   sizeof(out->data[out->length].station), station);
+        ++out->length;
+    }
+    fclose(file);
+    return 0;
+}
+
+// 按站点名称查找，找不到返回 nullptr。
+const Station *station_find(const StationList *stations,
+                            const char *station_name)
+{
+    int i;
+
+    for (i = 0; i < stations->length; ++i) {
+        if (strcmp(stations->data[i].station, station_name) == 0) {
+            return &stations->data[i];
+        }
+    }
+    return nullptr;
+}
+
+// 装载只有编号和当前站的车次模板。
+int load_train_templates(const char *path, Train *out, int max,
+                         int *count, RailsysError *error)
+{
+    FILE *file;
+    char line[256];
+    int line_no = 0;
+
+    *count = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot open data file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad train template header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *id;
+        char *station;
+        char *extra;
+        Train train;
+
+        ++line_no;
+        id = strtok(line, ",\r\n");
+        station = strtok(nullptr, ",\r\n");
+        extra = strtok(nullptr, ",\r\n");
+        if (id == nullptr || station == nullptr || extra != nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad train template line %d in %s",
+                              line_no + 1, path);
+            return -1;
+        }
+        if (*count >= max) {
+            fclose(file);
+            railsys_error_set(error, "too many train templates in %s",
+                              path);
+            return -1;
+        }
+        memset(&train, 0, sizeof(train));
+        copy_field(train.id, sizeof(train.id), id);
+        copy_field(train.current_station, sizeof(train.current_station),
+                   station);
+        out[*count] = train;
+        ++*count;
+    }
+    fclose(file);
+    return 0;
+}
+
+
+// 从 CSV 装载车厢类型定义。
+int coach_types_load(CoachTypeList *types, RailsysError *error)
+{
+    FILE *file;
+    char line[256];
+    int line_no = 0;
+
+    types->length = 0;
+    file = fopen("data/coach_types.csv", "r");
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot open data file: %s",
+                          "data/coach_types.csv");
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad coach type header");
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *fields[11];
+        int field_count = 0;
+        char *token = strtok(line, ",\r\n");
+        CoachType type;
+
+        ++line_no;
+        while (token != nullptr && field_count < 11) {
+            fields[field_count++] = token;
+            token = strtok(nullptr, ",\r\n");
+        }
+        if (field_count != 11 || types->length >= MAX_COACH_TYPES) {
+            fclose(file);
+            railsys_error_set(error, "bad coach type at line %d",
+                              line_no + 1);
+            return -1;
+        }
+        memset(&type, 0, sizeof(type));
+        copy_field(type.id, sizeof(type.id), fields[0]);
+        copy_field(type.name, sizeof(type.name), fields[1]);
+        type.is_sleeper = atoi(fields[3]);
+        type.min_per_row = atoi(fields[4]);
+        type.max_per_row = atoi(fields[5]);
+        type.rows = atoi(fields[6]);
+        type.capacity = atoi(fields[8]);
+        type.aisle_after = atoi(fields[9]);
+        type.row_separator = atoi(fields[10]);
+        type.columns = type.max_per_row;
+        type.is_dining = (strcmp(type.id, "dining") == 0) ? 1 : 0;
+        if (type.capacity < 0 || type.capacity > SEAT_TOTAL ||
+            type.rows < 0 || type.columns < 0) {
+            fclose(file);
+            railsys_error_set(error, "bad coach type at line %d",
+                              line_no + 1);
+            return -1;
+        }
+        types->data[types->length++] = type;
+    }
+    fclose(file);
+    return 0;
+}
+
+// 按类型编号查找。
+const CoachType *coach_type_find(const CoachTypeList *types,
+                                 const char *type_id)
+{
+    int i;
+
+    for (i = 0; i < types->length; ++i) {
+        if (strcmp(types->data[i].id, type_id) == 0) {
+            return &types->data[i];
+        }
+    }
+    return nullptr;
+}
+
+// 从 CSV 装载编组模板；文件不存在或只有表头时为空模板表。
+int formation_templates_load(FormationTemplateList *templates,
+                             const CoachTypeList *types,
+                             RailsysError *error)
+{
+    FILE *file;
+    char line[512];
+    int line_no = 0;
+
+    templates->length = 0;
+    file = fopen("data/formation_templates.csv", "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open formation templates");
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad formation template header");
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *id;
+        char *name;
+        char *types_text;
+        char *extra;
+        char *token;
+        FormationTemplate *tmpl;
+
+        ++line_no;
+        id = strtok(line, ",\r\n");
+        name = strtok(nullptr, ",\r\n");
+        types_text = strtok(nullptr, "\r\n");
+        extra = strtok(nullptr, "\r\n");
+        if (id == nullptr || name == nullptr || types_text == nullptr ||
+            extra != nullptr ||
+            templates->length >= MAX_FORMATION_TEMPLATES) {
+            fclose(file);
+            railsys_error_set(error, "bad formation template at line %d",
+                              line_no + 1);
+            return -1;
+        }
+        tmpl = &templates->data[templates->length];
+        memset(tmpl, 0, sizeof(*tmpl));
+        copy_field(tmpl->id, sizeof(tmpl->id), id);
+        copy_field(tmpl->name, sizeof(tmpl->name), name);
+        token = strtok(types_text, "|");
+        while (token != nullptr) {
+            if (tmpl->coach_count >= MAX_TEMPLATE_COACHES ||
+                coach_type_find(types, token) == nullptr) {
+                fclose(file);
+                railsys_error_set(error,
+                                  "bad formation template at line %d",
+                                  line_no + 1);
+                return -1;
+            }
+            copy_field(tmpl->type_ids[tmpl->coach_count],
+                       sizeof(tmpl->type_ids[0]), token);
+            ++tmpl->coach_count;
+            token = strtok(nullptr, "|");
+        }
+        if (tmpl->coach_count == 0) {
+            fclose(file);
+            railsys_error_set(error, "empty formation template");
+            return -1;
+        }
+        ++templates->length;
+    }
+    fclose(file);
+    return 0;
 }

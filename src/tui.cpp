@@ -2,6 +2,7 @@
 
 #include "railsys.hpp"
 
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstdarg>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -23,6 +25,7 @@
 #define C_USED "\033[32m"
 #define C_FREE "\033[90m"
 #define C_DIM "\033[2m"
+#define C_WARN "\033[1;33m"
 
 enum {
     KEY_NONE = 0,
@@ -35,9 +38,11 @@ enum {
 
 enum {
     TAB_TRAINS = 0,
+    TAB_CREATE,
+    TAB_STATIONS,
     TAB_GROUPS,
-    TAB_SEATS,
-    TAB_COUNT
+    TAB_COUNT,
+    TAB_SEATS = TAB_COUNT
 };
 
 typedef struct {
@@ -47,16 +52,122 @@ typedef struct {
     int train_scroll;
     char filter_from[32];
     char filter_to[32];
+    char filter_id[16];
+    char create_filter_from[32];
+    char create_filter_to[32];
+    char create_filter_id[16];
+    int create_selected;
+    int create_scroll;
+    int station_selected;
+    int station_scroll;
+    char station_filter_city[32];
+    char station_filter_station[32];
+    char dest_filter_city[32];
+    char dest_filter_station[32];
     int group_selected;
     int group_scroll;
     int group_coach_selected;
     int group_coach_scroll;
     int seat_selected;
+    int seat_row_scroll;
     char message[160];
     int message_is_error;
+    time_t clock_now;
+    time_t clock_last_real;
 } TuiState;
 
-static const char *const kTabNames[TAB_COUNT] = {"车次", "编组", "座席"};
+static const char *const kTabNames[TAB_COUNT] = {"车次", "创建", "站点", "编组"};
+
+static int tui_require_edit(TuiState *state);
+static int tui_copy_field(char *dest, size_t size, const char *src);
+static int tui_visible_stations(const TuiState *state, int *visible,
+                                const char *city, const char *name);
+static int tui_text_width(const char *text);
+static void tui_clear_region(int top, int left, int height, int width);
+static void tui_popup_frame(int top, int left, int height, int width,
+                            const char *title);
+
+// 将 TUI 内部时钟格式化为 HH:MM:SS。
+static void tui_clock_text(const TuiState *state, char *out, size_t size)
+{
+    struct tm tm_value;
+
+    if (localtime_r(&state->clock_now, &tm_value) == nullptr) {
+        snprintf(out, size, "--:--:--");
+        return;
+    }
+    snprintf(out, size, "%02d:%02d:%02d",
+             tm_value.tm_hour, tm_value.tm_min, tm_value.tm_sec);
+}
+
+// 让内部时钟随真实时间前进。
+static void tui_clock_tick(TuiState *state)
+{
+    time_t real_now = time(nullptr);
+
+    if (real_now > state->clock_last_real) {
+        state->clock_now += real_now - state->clock_last_real;
+        state->clock_last_real = real_now;
+    }
+}
+
+// 将内部时钟调整至本机现实时间。
+static void tui_clock_reset(TuiState *state)
+{
+    state->clock_now = time(nullptr);
+    state->clock_last_real = state->clock_now;
+}
+
+// 解析 +1h、-30m、+10s 等时间增量，成功返回 1，失败返回 -1。
+static int tui_parse_time_delta(const char *text, long *delta)
+{
+    const char *p = text;
+    long total = 0;
+    int any = 0;
+
+    while (*p != '\0') {
+        int sign = 1;
+        long value = 0;
+        char unit;
+
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (*p == '+' || *p == '-') {
+            sign = (*p == '-') ? -1 : 1;
+            ++p;
+        }
+        if (!isdigit((unsigned char)*p)) {
+            return -1;
+        }
+        while (isdigit((unsigned char)*p)) {
+            value = value * 10 + (*p - '0');
+            if (value > 1000000L) {
+                return -1;
+            }
+            ++p;
+        }
+        unit = (char)tolower((unsigned char)*p);
+        if (unit == 'h') {
+            value *= 3600L;
+        } else if (unit == 'm') {
+            value *= 60L;
+        } else if (unit != 's') {
+            return -1;
+        }
+        ++p;
+        total += sign * value;
+        any = 1;
+    }
+    if (!any) {
+        return -1;
+    }
+    *delta = total;
+    return 1;
+}
 
 static struct termios g_saved_termios;
 static int g_termios_saved = 0;
@@ -206,7 +317,7 @@ static int tui_read_byte(int timeout_ms, unsigned char *byte)
 }
 
 // 读取一个逻辑按键，方向键映射为 KEY_* 常量。
-static int tui_read_key(void)
+static int tui_read_key(int timeout_ms)
 {
     unsigned char ch;
     unsigned char code;
@@ -214,7 +325,7 @@ static int tui_read_key(void)
     if (g_stop) {
         return KEY_NONE;
     }
-    if (!tui_read_byte(-1, &ch)) {
+    if (!tui_read_byte(timeout_ms, &ch)) {
         return KEY_NONE;
     }
     if (ch == 3) {
@@ -424,19 +535,31 @@ static void tui_report_error(TuiState *state, const RailsysError *error)
     }
 }
 
-// 根据当前筛选条件生成可见车次下标列表。
+// 判断文本是否包含筛选关键字。
+static int tui_text_contains(const char *text, const char *query)
+{
+    return query[0] == '\0' || strstr(text, query) != nullptr;
+}
+
+// 根据单一筛选条件生成可见车次下标列表。
 static int tui_visible_trains(const TuiState *state, int *visible)
 {
     int i;
     int count = 0;
 
     for (i = 0; i < state->core->trains.length; ++i) {
+        const Train *train = &state->core->trains.data[i];
+
         if (state->filter_from[0] != '\0' &&
-            strcmp(state->core->trains.data[i].from, state->filter_from) != 0) {
+            !tui_text_contains(train->from, state->filter_from)) {
             continue;
         }
         if (state->filter_to[0] != '\0' &&
-            strcmp(state->core->trains.data[i].to, state->filter_to) != 0) {
+            !tui_text_contains(train->to, state->filter_to)) {
+            continue;
+        }
+        if (state->filter_id[0] != '\0' &&
+            !tui_text_contains(train->id, state->filter_id)) {
             continue;
         }
         visible[count] = i;
@@ -551,46 +674,163 @@ static int tui_used_seat_count(const SeatPool *pool)
 static void tui_draw_header(const TuiState *state, int cols)
 {
     char date_info[64];
+    char time_text[16];
     int i;
 
     tui_move(1, 1);
-    fputs(C_TITLE "railsys TUI" C_RESET "    ", stdout);
+    fputs(C_TITLE "railsys" C_RESET "    ", stdout);
     for (i = 0; i < TAB_COUNT; ++i) {
-        if (i == state->tab) {
+        if (i == state->tab ||
+            (state->tab == TAB_SEATS && i == TAB_GROUPS)) {
             fputs(C_ACTIVE, stdout);
         }
         printf("[%s]", kTabNames[i]);
         fputs(C_RESET " ", stdout);
     }
-    snprintf(date_info, sizeof(date_info), "日期: %s%s",
-             state->core->current_date,
+    tui_clock_text(state, time_text, sizeof(time_text));
+    snprintf(date_info, sizeof(date_info), "%s %s%s",
+             state->core->current_date, time_text,
              date_can_edit(state->core->current_date,
                            state->core->today) ? "" : " [只读]");
-    tui_move(1, 42);
+    tui_move(1, 48);
     fputs(C_DIM, stdout);
-    tui_print_field(date_info, cols > 42 ? cols - 42 : 1);
+    tui_print_field(date_info, cols > 48 ? cols - 48 : 1);
     fputs(C_RESET, stdout);
     tui_hline(2, cols, '=');
 }
 
-// 绘制底部状态栏和快捷键提示。
+// 右侧注释栏宽度（含分隔线）。
+static int tui_note_width(void)
+{
+    return 22;
+}
+
+// 内容区可用宽度：右侧注释栏启用时扣除其宽度。
+static int tui_content_width(int cols)
+{
+    int width = cols - 1;
+
+    if (cols >= 100) {
+        width = cols - tui_note_width() - 2;
+    }
+    return width > 0 ? width : 1;
+}
+
+// 按显示宽度折行，返回折出的行数。
+static int tui_wrap_text(const char *text, int width,
+                         char lines[][96], int max_lines)
+{
+    const char *cursor = text;
+    int count = 0;
+
+    while (*cursor != '\0' && count < max_lines) {
+        const char *start = cursor;
+        const char *last_space = nullptr;
+        int used = 0;
+        int bytes = 0;
+
+        while (*cursor != '\0') {
+            unsigned int codepoint;
+            int length = tui_utf8_decode(cursor, &codepoint);
+            int cells = tui_codepoint_width(codepoint);
+
+            if (length <= 0) {
+                break;
+            }
+            if (*cursor == ' ') {
+                last_space = cursor;
+            }
+            if (used + cells > width) {
+                break;
+            }
+            used += cells;
+            bytes += length;
+            cursor += length;
+        }
+        if (*cursor != '\0' && last_space != nullptr &&
+            last_space > start) {
+            bytes = (int)(last_space - start);
+            cursor = last_space + 1;
+        }
+        if (bytes <= 0) {
+            break;
+        }
+        if (bytes >= 96) {
+            bytes = 95;
+        }
+        memcpy(lines[count], start, (size_t)bytes);
+        lines[count][bytes] = '\0';
+        ++count;
+    }
+    return count;
+}
+
+// 在右侧纵向绘制注释栏，返回是否已绘制。
+static int tui_draw_side_note(int rows, int cols, const char *note)
+{
+    char lines[24][96];
+    int width;
+    int count;
+    int start_col;
+    int i;
+
+    if (cols < 100) {
+        return 0;
+    }
+    width = tui_note_width() - 3;
+    count = tui_wrap_text(note, width, lines, 24);
+    start_col = cols - tui_note_width() + 1;
+    for (i = 0; i < rows - 2; ++i) {
+        tui_move(i + 1, cols - tui_note_width());
+        fputs(C_DIM, stdout);
+        fputc('|', stdout);
+        fputs(C_RESET, stdout);
+    }
+    for (i = 0; i < count && 3 + i <= rows - 4; ++i) {
+        tui_move(3 + i, start_col);
+        fputs(C_DIM, stdout);
+        fputs(lines[i], stdout);
+        fputs(C_RESET, stdout);
+    }
+    return 1;
+}
+
+// 绘制注释栏、状态栏和快捷键提示。
 static void tui_draw_footer(const TuiState *state, int rows, int cols)
 {
     const char *hint;
+    const char *note;
     int status_row = rows - 2;
     int width = cols > 1 ? cols - 1 : 1;
 
     if (state->tab == TAB_TRAINS) {
-        hint = "↑/↓ 选择  A 新增  E 修改  D 删除  F 起点  T 终点  "
-               "C 清除  [ ] 日期  Y 输入  Tab  Q";
+        hint = "↑↓ 选择 E 改 D 删 F 筛选 C 清除 Tab 下页 q 上页 Esc 退";
+        note = "注: 黄色到达时间表示跨日列车（到达时间早于出发时间）；"
+               "编辑/删除需当天已创建该车次";
+    } else if (state->tab == TAB_CREATE) {
+        hint = "↑↓ 选模板 Enter 创建 F 筛选 C 清除 Tab 下页 q 上页 Esc 退";
+        note = "注: 起点自动取模板当前站；终点与时间用方向键选择；"
+               "已创建模板置顶高亮";
+    } else if (state->tab == TAB_STATIONS) {
+        hint = "↑↓ 站点 F 筛选 C 清除 Tab 下页 q 上页 Esc 退";
+        note = "注: F 依次筛选站点、城市，空项跳过；站点数据来自 "
+               "data/stations.csv，本页只读";
     } else if (state->tab == TAB_GROUPS) {
-        hint = "↑↓ 选编组  ←→ 选车厢  A 新建  C 加车厢  D 删车厢  "
-               "[ ] 日期  Y 输入  Tab  Q";
+        hint = "↑↓ 编组 ←→ 车厢 Enter 座位 A 建组 C 入栈 E 改型 D 出栈";
+        note = "注: 自定义编组为栈结构，车厢自动编号为 N号车；"
+               "A 可选模板编组或自定义编组";
     } else {
-        hint = "方向键 选座  A 分配1个  M 批量  F 释放  "
-               "[ ] 日期  Y 输入  H 今天  Tab  Q";
+        hint = "方向键 选座 A 分配 M 批量 F 释放 q 返回 Esc 退出";
+        note = "注: 每排字母独立从 A 开始；* 表示已占用；"
+               "卧铺每两排一条虚线，右侧为过道";
     }
 
+    if (!tui_draw_side_note(rows, cols, note)) {
+        tui_move(rows - 3, 1);
+        fputs(C_DIM, stdout);
+        tui_print_field(note, width);
+        fputs(C_RESET, stdout);
+    }
     tui_move(status_row, 1);
     fputs(state->message_is_error ? C_ERROR : C_OK, stdout);
     tui_print_field(state->message[0] != '\0' ? state->message : "就绪",
@@ -601,6 +841,12 @@ static void tui_draw_footer(const TuiState *state, int rows, int cols)
     fputs(C_DIM, stdout);
     tui_print_field(hint, width);
     fputs(C_RESET, stdout);
+}
+
+// 判断车次是否跨日：到达时间早于出发时间。
+static int tui_is_cross_day(const Train *train)
+{
+    return strcmp(train->depart, train->arrive) > 0;
 }
 
 // 绘制车次列表和当前筛选条件。
@@ -640,23 +886,29 @@ static void tui_draw_trains(TuiState *state, int rows, int cols)
     }
     start = state->train_scroll;
 
-    snprintf(info, sizeof(info), "筛选  起点: %s  终点: %s  匹配: %d 条",
-             state->filter_from[0] != '\0' ? state->filter_from : "(全部)",
-             state->filter_to[0] != '\0' ? state->filter_to : "(全部)",
+    snprintf(info, sizeof(info),
+             "起点: %s  终点: %s  ID: %s  匹配: %d 条",
+             state->filter_from[0] != '\0'
+                 ? state->filter_from : "(全部)",
+             state->filter_to[0] != '\0'
+                 ? state->filter_to : "(全部)",
+             state->filter_id[0] != '\0'
+                 ? state->filter_id : "(全部)",
              count);
     tui_move(3, 1);
-    tui_print_field(info, cols - 1);
+    tui_print_field(info, tui_content_width(cols));
 
     tui_move(4, 1);
     fputs("  ", stdout);
     tui_print_field("ID", 8);
-    tui_print_field("起点", 12);
-    tui_print_field("终点", 12);
-    tui_print_field("出发", 7);
-    tui_print_field("到达", 7);
-    tui_print_field("总座", 7);
-    tui_print_field("已占", 7);
-    tui_print_field("空余", 7);
+    tui_print_field("起点", 10);
+    tui_print_field("终点", 10);
+    tui_print_field("出发", 6);
+    tui_print_field("到达", 6);
+    tui_print_field("当前站", 10);
+    tui_print_field("总座", 6);
+    tui_print_field("已占", 6);
+    tui_print_field("空余", 6);
 
     if (count == 0) {
         tui_move(5, 1);
@@ -665,7 +917,7 @@ static void tui_draw_trains(TuiState *state, int rows, int cols)
     }
 
     row = 5;
-    for (i = start; i < count && row <= rows - 3; ++i) {
+    for (i = start; i < count && row <= rows - 4; ++i) {
         const Train *train = &state->core->trains.data[visible[i]];
         TrainSeatStats stats;
 
@@ -676,16 +928,791 @@ static void tui_draw_trains(TuiState *state, int rows, int cols)
         }
         fputs(i == state->train_selected ? "> " : "  ", stdout);
         tui_print_field(train->id, 8);
-        tui_print_field(train->from, 12);
-        tui_print_field(train->to, 12);
-        tui_print_field(train->depart, 7);
-        tui_print_field(train->arrive, 7);
+        tui_print_field(train->from, 10);
+        tui_print_field(train->to, 10);
+        tui_print_field(train->depart, 6);
+        if (tui_is_cross_day(train)) {
+            fputs(C_WARN, stdout);
+        }
+        tui_print_field(train->arrive, 6);
+        if (tui_is_cross_day(train)) {
+            fputs(C_RESET, stdout);
+            if (i == state->train_selected) {
+                fputs(C_ACTIVE, stdout);
+            }
+        }
+        tui_print_field(train->current_station, 10);
         snprintf(number, sizeof(number), "%d", stats.total);
-        tui_print_field(number, 7);
+        tui_print_field(number, 6);
         snprintf(number, sizeof(number), "%d", stats.occupied);
-        tui_print_field(number, 7);
+        tui_print_field(number, 6);
         snprintf(number, sizeof(number), "%d", stats.free);
-        tui_print_field(number, 7);
+        tui_print_field(number, 6);
+        fputs(C_RESET, stdout);
+        ++row;
+    }
+}
+
+// 判断模板是否已在当前日期创建。
+static int tui_template_created(const TuiState *state, const char *id)
+{
+    return seqlist_find_by_id(&state->core->trains, id) != nullptr;
+}
+
+// 判断模板是否匹配创建页的分项筛选条件。
+static int tui_template_matches(const TuiState *state, const Train *tmpl)
+{
+    const Train *created = seqlist_find_by_id(&state->core->trains,
+                                              tmpl->id);
+
+    if (state->create_filter_from[0] != '\0' &&
+        !tui_text_contains(tmpl->current_station,
+                           state->create_filter_from)) {
+        return 0;
+    }
+    if (state->create_filter_to[0] != '\0') {
+        if (created == nullptr ||
+            !tui_text_contains(created->to,
+                               state->create_filter_to)) {
+            return 0;
+        }
+    }
+    if (state->create_filter_id[0] != '\0' &&
+        !tui_text_contains(tmpl->id, state->create_filter_id)) {
+        return 0;
+    }
+    return 1;
+}
+
+// 生成创建页可见模板下标：已创建优先，再按模板顺序。
+static int tui_visible_templates(const TuiState *state, int *visible)
+{
+    int pass;
+    int i;
+    int count = 0;
+
+    for (pass = 0; pass < 2; ++pass) {
+        for (i = 0; i < state->core->templates.length; ++i) {
+            const Train *tmpl = &state->core->templates.data[i];
+            int created = tui_template_created(state, tmpl->id);
+
+            if ((pass == 0) != (created != 0)) {
+                continue;
+            }
+            if (!tui_template_matches(state, tmpl)) {
+                continue;
+            }
+            visible[count] = i;
+            ++count;
+        }
+    }
+    return count;
+}
+
+// 返回当前选中的车次模板，没有模板时返回 nullptr。
+static Train *tui_selected_template(TuiState *state)
+{
+    int visible[MAX_TRAINS];
+    int count = tui_visible_templates(state, visible);
+
+    if (count <= 0) {
+        state->create_selected = 0;
+        return nullptr;
+    }
+    if (state->create_selected < 0) {
+        state->create_selected = 0;
+    }
+    if (state->create_selected >= count) {
+        state->create_selected = count - 1;
+    }
+    return &state->core->templates.data[visible[state->create_selected]];
+}
+
+// 绘制模板库：已创建模板置顶并高亮，支持单一筛选。
+static void tui_draw_create(TuiState *state, int rows, int cols)
+{
+    int visible[MAX_TRAINS];
+    int count = tui_visible_templates(state, visible);
+    int total = state->core->templates.length;
+    int capacity = rows - 7;
+    int row;
+    int i;
+    char info[192];
+
+    if (capacity < 1) {
+        capacity = 1;
+    }
+    if (count == 0) {
+        state->create_selected = 0;
+        state->create_scroll = 0;
+    } else {
+        if (state->create_selected < 0) {
+            state->create_selected = 0;
+        }
+        if (state->create_selected >= count) {
+            state->create_selected = count - 1;
+        }
+        if (state->create_selected < state->create_scroll) {
+            state->create_scroll = state->create_selected;
+        }
+        if (state->create_selected >= state->create_scroll + capacity) {
+            state->create_scroll = state->create_selected - capacity + 1;
+        }
+        if (state->create_scroll < 0) {
+            state->create_scroll = 0;
+        }
+    }
+
+    snprintf(info, sizeof(info),
+             "模板:%d 起点:%s 终点:%s ID:%s 匹配:%d %s",
+             total,
+             state->create_filter_from[0] != '\0'
+                 ? state->create_filter_from : "(全部)",
+             state->create_filter_to[0] != '\0'
+                 ? state->create_filter_to : "(全部)",
+             state->create_filter_id[0] != '\0'
+                 ? state->create_filter_id : "(全部)",
+             count,
+             date_can_edit(state->core->current_date,
+                           state->core->today) ? "" : "[只读]");
+    tui_move(3, 1);
+    tui_print_field(info, tui_content_width(cols));
+
+    tui_move(4, 1);
+    fputs("  ", stdout);
+    tui_print_field("ID", 8);
+    tui_print_field("当前站", 14);
+    tui_print_field("状态", 8);
+
+    if (count == 0) {
+        tui_move(5, 1);
+        fputs("没有匹配的模板", stdout);
+        return;
+    }
+
+    row = 5;
+    for (i = state->create_scroll;
+         i < count && row <= rows - 4; ++i) {
+        const Train *train = &state->core->templates.data[visible[i]];
+        int created = tui_template_created(state, train->id);
+
+        tui_move(row, 1);
+        if (i == state->create_selected) {
+            fputs(C_ACTIVE, stdout);
+        } else if (created) {
+            fputs(C_OK, stdout);
+        }
+        fputs(i == state->create_selected ? "> " : "  ", stdout);
+        tui_print_field(train->id, 8);
+        tui_print_field(train->current_station, 14);
+        tui_print_field(created ? "已创建" : "未创建", 8);
+        fputs(C_RESET, stdout);
+        ++row;
+    }
+}
+
+// 计算 UTF-8 文本的终端显示宽度。
+static int tui_text_width(const char *text)
+{
+    const char *cursor = text;
+    int used = 0;
+
+    while (*cursor != '\0') {
+        unsigned int codepoint;
+        int length = tui_utf8_decode(cursor, &codepoint);
+
+        if (length <= 0) {
+            break;
+        }
+        used += tui_codepoint_width(codepoint);
+        cursor += length;
+    }
+    return used;
+}
+
+// 用空格清除一块矩形区域。
+static void tui_clear_region(int top, int left, int height, int width)
+{
+    int row;
+    int column;
+    char blank[256];
+
+    if (width >= (int)sizeof(blank)) {
+        width = (int)sizeof(blank) - 1;
+    }
+    if (width < 1) {
+        return;
+    }
+    memset(blank, ' ', (size_t)width);
+    blank[width] = '\0';
+    for (row = 0; row < height; ++row) {
+        tui_move(top + row, left);
+        fputs(blank, stdout);
+    }
+    (void)column;
+}
+
+// 绘制弹窗边框和标题。
+static void tui_popup_frame(int top, int left, int height, int width,
+                            const char *title)
+{
+    int row;
+    int i;
+    int title_width = tui_text_width(title);
+
+    tui_move(top, left);
+    fputc('+', stdout);
+    for (i = 0; i < width - 2; ++i) {
+        fputc('-', stdout);
+    }
+    fputc('+', stdout);
+    if (title_width > 0 && title_width <= width - 6) {
+        tui_move(top, left + 2);
+        fputs(" ", stdout);
+        fputs(C_TITLE, stdout);
+        fputs(title, stdout);
+        fputs(C_RESET, stdout);
+        fputs(" ", stdout);
+    }
+    for (row = 1; row < height - 1; ++row) {
+        tui_move(top + row, left);
+        fputc('|', stdout);
+        tui_move(top + row, left + width - 1);
+        fputc('|', stdout);
+    }
+    tui_move(top + height - 1, left);
+    fputc('+', stdout);
+    for (i = 0; i < width - 2; ++i) {
+        fputc('-', stdout);
+    }
+    fputc('+', stdout);
+}
+
+// 弹窗列表选择，可指定初始下标：返回选中下标，取消返回 -1。
+static int tui_pick_index_from(const char *title,
+                               const char *const *items,
+                               int count, int start)
+{
+    int selected = start;
+    int scroll = start > 0 ? start : 0;
+    int rows;
+    int cols;
+    int last_top = 0;
+    int last_left = 0;
+    int last_height = 0;
+    int last_width = 0;
+
+    if (count <= 0) {
+        return -1;
+    }
+    if (selected < 0) {
+        selected = 0;
+    }
+    if (selected >= count) {
+        selected = count - 1;
+    }
+    while (!g_stop) {
+        int visible;
+        int height;
+        int width = 34;
+        int top;
+        int left;
+        int line;
+        int i;
+
+        tui_get_size(&rows, &cols);
+        visible = count < 12 ? count : 12;
+        if (visible > rows - 4) {
+            visible = rows - 4;
+        }
+        if (visible < 1) {
+            visible = 1;
+        }
+        for (i = 0; i < count; ++i) {
+            int item_width = tui_text_width(items[i]) + 8;
+
+            if (item_width > width) {
+                width = item_width;
+            }
+        }
+        if (width > cols - 4) {
+            width = cols - 4;
+        }
+        if (width < 20) {
+            width = 20;
+        }
+        height = visible + 2;
+        top = (rows - height) / 2;
+        left = (cols - width) / 2;
+        if (top < 1) {
+            top = 1;
+        }
+        if (left < 1) {
+            left = 1;
+        }
+
+        if (selected < scroll) {
+            scroll = selected;
+        }
+        if (selected >= scroll + visible) {
+            scroll = selected - visible + 1;
+        }
+
+        if (last_height > 0) {
+            tui_clear_region(last_top, last_left, last_height,
+                             last_width);
+        }
+        last_top = top;
+        last_left = left;
+        last_height = height;
+        last_width = width;
+
+        tui_popup_frame(top, left, height, width, title);
+        for (line = 0; line < visible && scroll + line < count;
+             ++line) {
+            int index = scroll + line;
+
+            tui_move(top + 1 + line, left + 2);
+            if (index == selected) {
+                fputs(C_ACTIVE, stdout);
+            }
+            printf("%s%s", index == selected ? "> " : "  ",
+                   items[index]);
+            fputs(C_RESET, stdout);
+        }
+        tui_move(top + height - 1, left + 2);
+        fputs("↑↓选择 Enter确认 Esc取消", stdout);
+        fflush(stdout);
+        {
+            int key = tui_read_key(1000);
+
+            if (key == KEY_ESC || key == 3 || key == 'q' || key == 'Q') {
+                tui_clear_region(top, left, height, width);
+                return -1;
+            }
+            if (key == KEY_UP && selected > 0) {
+                --selected;
+            } else if (key == KEY_DOWN && selected + 1 < count) {
+                ++selected;
+            } else if (key == '\r' || key == '\n') {
+                tui_clear_region(top, left, height, width);
+                return selected;
+            }
+        }
+    }
+    return -1;
+}
+
+// 通用列表选择：返回选中下标，取消返回 -1。
+static int tui_pick_index(const char *title, const char *const *items,
+                          int count)
+{
+    return tui_pick_index_from(title, items, count, 0);
+}
+
+// 选择终点站，支持城市/站点筛选；取消返回 -1。
+static int tui_pick_destination(TuiState *state, const char *origin)
+{
+    int visible[MAX_STATIONS];
+    int selected = 0;
+    int scroll = 0;
+    int rows;
+    int cols;
+    int last_top = 0;
+    int last_left = 0;
+    int last_height = 0;
+    int last_width = 0;
+
+    (void)origin;
+    if (state->core->stations.length <= 0) {
+        tui_set_message(state, 1, "站点数据为空");
+        return -1;
+    }
+    while (!g_stop) {
+        int count = tui_visible_stations(state, visible,
+                                         state->dest_filter_city,
+                                         state->dest_filter_station);
+        int visible_rows;
+        int height;
+        int width = 30;
+        int top;
+        int left;
+        int line;
+        int i;
+        char header[128];
+
+        tui_get_size(&rows, &cols);
+        visible_rows = count < 12 ? count : 12;
+        if (visible_rows < 1) {
+            visible_rows = 1;
+        }
+        if (visible_rows > rows - 6) {
+            visible_rows = rows - 6;
+        }
+        for (i = 0; i < count; ++i) {
+            const Station *station =
+                &state->core->stations.data[visible[i]];
+            int item_width = tui_text_width(station->city) +
+                             tui_text_width(station->station) + 10;
+
+            if (item_width > width) {
+                width = item_width;
+            }
+        }
+        if (width > cols - 4) {
+            width = cols - 4;
+        }
+        if (width < 24) {
+            width = 24;
+        }
+        height = visible_rows + 3;
+        top = (rows - height) / 2;
+        left = (cols - width) / 2;
+        if (top < 1) {
+            top = 1;
+        }
+        if (left < 1) {
+            left = 1;
+        }
+        if (count == 0) {
+            selected = 0;
+            scroll = 0;
+        } else {
+            if (selected < 0) {
+                selected = 0;
+            }
+            if (selected >= count) {
+                selected = count - 1;
+            }
+            if (selected < scroll) {
+                scroll = selected;
+            }
+            if (selected >= scroll + visible_rows) {
+                scroll = selected - visible_rows + 1;
+            }
+        }
+
+        if (last_height > 0) {
+            tui_clear_region(last_top, last_left, last_height,
+                             last_width);
+        }
+        last_top = top;
+        last_left = left;
+        last_height = height;
+        last_width = width;
+
+        snprintf(header, sizeof(header), "选择终点站  站点:%s 城市:%s",
+                 state->dest_filter_city[0] != '\0'
+                     ? state->dest_filter_city : "(全部)",
+                 state->dest_filter_station[0] != '\0'
+                     ? state->dest_filter_station : "(全部)");
+        tui_popup_frame(top, left, height, width, header);
+        for (line = 0; line < visible_rows && scroll + line < count;
+             ++line) {
+            int index = scroll + line;
+            const Station *station =
+                &state->core->stations.data[visible[index]];
+
+            tui_move(top + 1 + line, left + 2);
+            if (index == selected) {
+                fputs(C_ACTIVE, stdout);
+            }
+            printf("%s%-12s %s", index == selected ? "> " : "  ",
+                   station->station, station->city);
+            fputs(C_RESET, stdout);
+        }
+        if (count == 0) {
+            tui_move(top + 1, left + 2);
+            fputs("没有匹配站点", stdout);
+        }
+        tui_move(top + height - 1, left + 2);
+        fputs("↑↓选择 Enter确认 F筛选 C清除 Esc取消", stdout);
+        fflush(stdout);
+        {
+            int key = tui_read_key(1000);
+
+            if (key == KEY_ESC || key == 3 || key == 'q' || key == 'Q') {
+                tui_clear_region(top, left, height, width);
+                return -1;
+            }
+            if (key == 'f' || key == 'F') {
+                char city[32];
+                char station[32];
+
+                if (tui_read_line("站点筛选（留空跳过）: ", station,
+                                  (int)sizeof(station)) &&
+                    tui_read_line("城市筛选（留空跳过）: ", city,
+                                  (int)sizeof(city))) {
+                    (void)tui_copy_field(state->dest_filter_city,
+                                         sizeof(state->dest_filter_city),
+                                         city);
+                    (void)tui_copy_field(
+                        state->dest_filter_station,
+                        sizeof(state->dest_filter_station), station);
+                    selected = 0;
+                    scroll = 0;
+                }
+            } else if (key == 'c' || key == 'C') {
+                state->dest_filter_city[0] = '\0';
+                state->dest_filter_station[0] = '\0';
+                selected = 0;
+                scroll = 0;
+            } else if (key == KEY_UP && selected > 0) {
+                --selected;
+            } else if (key == KEY_DOWN && selected + 1 < count) {
+                ++selected;
+            } else if ((key == '\r' || key == '\n') && count > 0) {
+                int picked = visible[selected];
+
+                tui_clear_region(top, left, height, width);
+                return picked;
+            }
+        }
+    }
+    return -1;
+}
+
+// 选择小时，取消返回 -1。
+static int tui_pick_hour(const char *title, int default_hour)
+{
+    const char *items[24];
+    char text[24][8];
+    int i;
+    int start = 0;
+
+    for (i = 0; i < 24; ++i) {
+        snprintf(text[i], sizeof(text[i]), "%02d", i);
+        items[i] = text[i];
+    }
+    if (default_hour >= 0 && default_hour < 24) {
+        start = default_hour;
+    }
+    if (start > 0) {
+        int picked = tui_pick_index_from(title, items, 24, start);
+
+        return picked;
+    }
+    return tui_pick_index(title, items, 24);
+}
+
+// 选择分钟（5 分钟步长），取消返回 -1。
+static int tui_pick_minute(const char *title)
+{
+    const char *items[60];
+    char text[60][8];
+    int i;
+
+    for (i = 0; i < 60; ++i) {
+        snprintf(text[i], sizeof(text[i]), "%02d", i);
+        items[i] = text[i];
+    }
+    return tui_pick_index(title, items, 60);
+}
+
+// 通过方向键选择时间，写入 HH:MM；取消返回 -1。
+static int tui_pick_time(const char *title, int default_hour,
+                         char *out, size_t size)
+{
+    int hour = tui_pick_hour(title, default_hour);
+    int minute;
+
+    if (hour < 0) {
+        return -1;
+    }
+    minute = tui_pick_minute(title);
+    if (minute < 0) {
+        return -1;
+    }
+    snprintf(out, size, "%02d:%02d", hour, minute);
+    return 0;
+}
+
+// 将当前选中的车次模板创建到当前日期。
+static void tui_create_from_template(TuiState *state)
+{
+    Train *template_train = tui_selected_template(state);
+    Train train;
+    RailsysError error;
+    char to[64];
+    char depart[32];
+    char arrive[32];
+
+    if (template_train == nullptr) {
+        tui_set_message(state, 1, "模板库为空");
+        return;
+    }
+    if (!tui_require_edit(state)) {
+        return;
+    }
+    {
+        int index = tui_pick_destination(state,
+                                        template_train->current_station);
+
+        if (index < 0) {
+            tui_set_message(state, 0, "已取消创建车次");
+            return;
+        }
+        snprintf(to, sizeof(to), "%s",
+                 state->core->stations.data[index].station);
+    }
+    if (tui_pick_time("选择出发时间", 8, depart,
+                      sizeof(depart)) != 0) {
+        tui_set_message(state, 0, "已取消创建车次");
+        return;
+    }
+    if (tui_pick_time("选择到达时间", 10, arrive,
+                      sizeof(arrive)) != 0) {
+        tui_set_message(state, 0, "已取消创建车次");
+        return;
+    }
+
+    memset(&train, 0, sizeof(train));
+    if (tui_copy_field(train.id, sizeof(train.id),
+                       template_train->id) != 0 ||
+        tui_copy_field(train.current_station,
+                       sizeof(train.current_station),
+                       template_train->current_station) != 0 ||
+        tui_copy_field(train.from, sizeof(train.from),
+                       template_train->current_station) != 0 ||
+        tui_copy_field(train.to, sizeof(train.to), to) != 0 ||
+        tui_copy_field(train.depart, sizeof(train.depart),
+                       depart) != 0 ||
+        tui_copy_field(train.arrive, sizeof(train.arrive),
+                       arrive) != 0) {
+        tui_set_message(state, 1, "字段长度超过限制，未创建车次");
+        return;
+    }
+    if (service_train_add(state->core, &train, &error) != 0) {
+        tui_report_error(state, &error);
+        return;
+    }
+    state->filter_from[0] = '\0';
+    state->filter_to[0] = '\0';
+    state->filter_id[0] = '\0';
+    state->create_filter_from[0] = '\0';
+    state->create_filter_to[0] = '\0';
+    state->create_filter_id[0] = '\0';
+    state->tab = TAB_TRAINS;
+    state->train_selected = state->core->trains.length - 1;
+    state->train_scroll = 0;
+    tui_set_message(state, 0, "已在 %s 创建车次 %s",
+                    state->core->current_date, train.id);
+}
+
+// 判断站点是否匹配城市/站点子串筛选。
+static int tui_station_matches(const Station *station, const char *city,
+                               const char *name)
+{
+    if (city[0] != '\0' && strstr(station->city, city) == nullptr) {
+        return 0;
+    }
+    if (name[0] != '\0' && strstr(station->station, name) == nullptr) {
+        return 0;
+    }
+    return 1;
+}
+
+// 生成符合筛选条件的站点下标。
+static int tui_visible_stations(const TuiState *state, int *visible,
+                                const char *city, const char *name)
+{
+    int count = 0;
+    int i;
+
+    for (i = 0; i < state->core->stations.length; ++i) {
+        if (tui_station_matches(&state->core->stations.data[i],
+                                city, name)) {
+            visible[count] = i;
+            ++count;
+        }
+    }
+    return count;
+}
+
+// 绘制真实站点列表，支持城市/站点筛选。
+static void tui_draw_stations(TuiState *state, int rows, int cols)
+{
+    int visible[MAX_STATIONS];
+    int capacity = rows - 7;
+    int total = state->core->stations.length;
+    int count = tui_visible_stations(state, visible,
+                                     state->station_filter_city,
+                                     state->station_filter_station);
+    int cities = 0;
+    int row;
+    int i;
+    char info[192];
+
+    if (capacity < 1) {
+        capacity = 1;
+    }
+    for (i = 0; i < total; ++i) {
+        if (i == 0 ||
+            strcmp(state->core->stations.data[i].city,
+                   state->core->stations.data[i - 1].city) != 0) {
+            ++cities;
+        }
+    }
+    if (count == 0) {
+        state->station_selected = 0;
+        state->station_scroll = 0;
+    } else {
+        if (state->station_selected < 0) {
+            state->station_selected = 0;
+        }
+        if (state->station_selected >= count) {
+            state->station_selected = count - 1;
+        }
+        if (state->station_selected < state->station_scroll) {
+            state->station_scroll = state->station_selected;
+        }
+        if (state->station_selected >= state->station_scroll + capacity) {
+            state->station_scroll = state->station_selected - capacity + 1;
+        }
+        if (state->station_scroll < 0) {
+            state->station_scroll = 0;
+        }
+    }
+
+    snprintf(info, sizeof(info),
+             "站点:%d 城市:%d  城市筛选:%s  站点筛选:%s  匹配:%d",
+             total, cities,
+             state->station_filter_city[0] != '\0'
+                 ? state->station_filter_city : "(全部)",
+             state->station_filter_station[0] != '\0'
+                 ? state->station_filter_station : "(全部)",
+             count);
+    tui_move(3, 1);
+    tui_print_field(info, tui_content_width(cols));
+    tui_move(4, 1);
+    fputs("  ", stdout);
+    tui_print_field("站点", 24);
+    tui_print_field("城市", 14);
+
+    if (total == 0) {
+        tui_move(5, 1);
+        fputs("站点数据为空，请检查 data/stations.csv", stdout);
+        return;
+    }
+    if (count == 0) {
+        tui_move(5, 1);
+        fputs("没有匹配的站点", stdout);
+        return;
+    }
+
+    row = 5;
+    for (i = state->station_scroll;
+         i < count && row <= rows - 4; ++i) {
+        const Station *station =
+            &state->core->stations.data[visible[i]];
+
+        tui_move(row, 1);
+        if (i == state->station_selected) {
+            fputs(C_ACTIVE, stdout);
+        }
+        fputs(i == state->station_selected ? "> " : "  ", stdout);
+        tui_print_field(station->station, 24);
+        tui_print_field(station->city, 14);
         fputs(C_RESET, stdout);
         ++row;
     }
@@ -755,7 +1782,7 @@ static void tui_draw_groups(TuiState *state, int rows, int cols)
     snprintf(info, sizeof(info), "编组数量: %d   当前车厢数: %d",
              state->core->group_count, coach_count);
     tui_move(3, 1);
-    tui_print_field(info, cols - 1);
+    tui_print_field(info, tui_content_width(cols));
 
     tui_move(4, 1);
     fputs("  ", stdout);
@@ -763,6 +1790,7 @@ static void tui_draw_groups(TuiState *state, int rows, int cols)
     tui_print_field("节数", 4);
     tui_move(4, right_col);
     tui_print_field("车厢", 8);
+    tui_print_field("类型", 10);
     tui_print_field("座位", 6);
     tui_print_field("已占", 6);
 
@@ -774,7 +1802,7 @@ static void tui_draw_groups(TuiState *state, int rows, int cols)
 
     row = 5;
     for (i = state->group_scroll;
-         i < state->core->group_count && row <= rows - 3; ++i) {
+         i < state->core->group_count && row <= rows - 4; ++i) {
         char number[16];
 
         tui_move(row, 1);
@@ -799,7 +1827,7 @@ static void tui_draw_groups(TuiState *state, int rows, int cols)
         Coach *coach = tui_coach_at(group, coach_index);
 
         row = 5;
-        while (coach != nullptr && row <= rows - 3) {
+        while (coach != nullptr && row <= rows - 4) {
             char number[16];
             char used_text[16];
 
@@ -810,6 +1838,15 @@ static void tui_draw_groups(TuiState *state, int rows, int cols)
             fputs(coach_index == state->group_coach_selected ? "> " : "  ",
                   stdout);
             tui_print_field(coach->id, 8);
+            {
+                const CoachType *coach_type =
+                    coach_type_find(&state->core->coach_types,
+                                    coach->type_id);
+
+                tui_print_field(coach_type != nullptr
+                                    ? coach_type->name : coach->type_id,
+                                10);
+            }
             snprintf(number, sizeof(number), "%d", coach->seats.capacity);
             tui_print_field(number, 6);
             snprintf(used_text, sizeof(used_text), "%d",
@@ -829,53 +1866,129 @@ static void tui_draw_seats(TuiState *state, int cols)
 {
     Group *group = tui_selected_group(state);
     Coach *coach = tui_selected_coach(state);
+    const CoachType *type = nullptr;
     int used;
     int capacity;
+    int columns;
+    int visible_rows;
     char info[128];
-    int i;
 
     if (group == nullptr || coach == nullptr) {
         tui_move(3, 1);
         fputs("请先在编组页选择一节车厢", stdout);
         return;
     }
-
+    type = coach_type_find(&state->core->coach_types, coach->type_id);
     capacity = coach->seats.capacity;
+    columns = coach->columns > 0 ? coach->columns : 1;
+    if (capacity == 0) {
+        state->seat_selected = 0;
+        state->seat_row_scroll = 0;
+        snprintf(info, sizeof(info),
+                 "车次 %s   车厢 %s   %s不载客，座位数 0",
+                 group->train_id, coach->id,
+                 type != nullptr ? type->name : "该车厢");
+        tui_move(3, 1);
+        tui_print_field(info, tui_content_width(cols));
+        return;
+    }
     if (state->seat_selected < 0) {
         state->seat_selected = 0;
     }
     if (state->seat_selected >= capacity) {
         state->seat_selected = capacity - 1;
     }
+    visible_rows = 13;
+    {
+        int sep = (type != nullptr) ? type->row_separator : 0;
+        int total_rows = coach->rows;
+        int total_lines = total_rows;
+        int selected_row = state->seat_selected / columns;
+        int selected_line;
+
+        if (sep > 0 && total_rows > 1) {
+            total_lines += (total_rows - 1) / sep;
+        }
+        selected_line = selected_row;
+        if (sep > 0) {
+            selected_line += selected_row / sep;
+        }
+        if (selected_line < state->seat_row_scroll) {
+            state->seat_row_scroll = selected_line;
+        }
+        if (selected_line >= state->seat_row_scroll + visible_rows) {
+            state->seat_row_scroll = selected_line - visible_rows + 1;
+        }
+        if (state->seat_row_scroll < 0) {
+            state->seat_row_scroll = 0;
+        }
+        if (state->seat_row_scroll > total_lines - 1) {
+            state->seat_row_scroll = total_lines > 0 ? total_lines - 1 : 0;
+        }
+    }
     used = tui_used_seat_count(&coach->seats);
 
     snprintf(info, sizeof(info),
-             "车次 %s   车厢 %s   已占用: %d   空闲: %d   总计: %d",
-             group->train_id, coach->id, used, capacity - used, capacity);
+             "车次 %s  车厢 %s  %s  已占: %d 空闲: %d 总: %d",
+             group->train_id, coach->id,
+             type != nullptr ? type->name : "车厢",
+             used, capacity - used, capacity);
     tui_move(3, 1);
-    tui_print_field(info, cols - 1);
-
+    tui_print_field(info, tui_content_width(cols));
     tui_move(4, 1);
-    fputs("Sxx* = 已占用    Sxx = 空闲    方向键选择座席", stdout);
+    fputs("1A* 已占用  1A 空闲  A 分配选中  Esc 返回", stdout);
 
-    for (i = 0; i < capacity; ++i) {
-        int row = 5 + i / 10;
-        int col = 1 + (i % 10) * 7;
-        char cell[16];
+    {
+        int sep = (type != nullptr) ? type->row_separator : 0;
+        int row;
+        int total_rows = coach->rows;
 
-        tui_move(row, col);
-        if (i == state->seat_selected) {
-            fputs(C_ACTIVE, stdout);
-        } else if (coach->seats.slots[i].used != 0) {
-            fputs(C_USED, stdout);
-        } else {
-            fputs(C_FREE, stdout);
+        for (row = 0; row < total_rows; ++row) {
+            int display_line = row + (sep > 0 ? row / sep : 0);
+            int visible_row = display_line - state->seat_row_scroll;
+            int column;
+
+            for (column = 0; column < columns; ++column) {
+                int index = row * columns + column;
+                int col = 9 + column * 4;
+                char cell[16];
+
+                if (index >= capacity) {
+                    break;
+                }
+                if (visible_row < 0 || visible_row >= visible_rows) {
+                    continue;
+                }
+                if (type != nullptr && type->aisle_after > 0 &&
+                    column >= type->aisle_after) {
+                    col += 4;
+                }
+                tui_move(5 + visible_row, col);
+                if (index == state->seat_selected) {
+                    fputs(C_ACTIVE, stdout);
+                } else if (coach->seats.slots[index].used != 0) {
+                    fputs(C_USED, stdout);
+                } else {
+                    fputs(C_FREE, stdout);
+                }
+                snprintf(cell, sizeof(cell), "%s%c",
+                         coach->seats.slots[index].id,
+                         coach->seats.slots[index].used != 0 ? '*' : ' ');
+                tui_print_field(cell, 4);
+                fputs(C_RESET, stdout);
+            }
+            if (sep > 0 && (row + 1) % sep == 0 && row + 1 < total_rows) {
+                int sep_line = display_line + 1;
+                int sep_visible = sep_line - state->seat_row_scroll;
+
+                if (sep_visible >= 0 && sep_visible < visible_rows) {
+                    tui_move(5 + sep_visible, 1);
+                    fputs(C_DIM
+                          "----------------------------------------"
+                          C_RESET, stdout);
+                }
+            }
         }
-        snprintf(cell, sizeof(cell), "%s%c",
-                 coach->seats.slots[i].id,
-                 coach->seats.slots[i].used != 0 ? '*' : ' ');
-        tui_print_field(cell, 7);
-        fputs(C_RESET, stdout);
     }
 }
 
@@ -887,12 +2000,12 @@ static void tui_draw(TuiState *state)
 
     tui_get_size(&rows, &cols);
     fputs("\033[2J\033[H\033[?25l", stdout);
-    if (rows < 16 || cols < 76) {
+    if (rows < 24 || cols < 76) {
         int width = cols > 1 ? cols - 1 : 1;
 
         tui_move(1, 1);
         fputs(C_ERROR, stdout);
-        tui_print_field("终端窗口太小，至少需要 16 行 x 76 列。按 Q 退出。",
+        tui_print_field("终端窗口太小，至少需要 24 行 x 76 列。按 Q 退出。",
                         width);
         fputs(C_RESET, stdout);
         fflush(stdout);
@@ -902,6 +2015,10 @@ static void tui_draw(TuiState *state)
     tui_draw_header(state, cols);
     if (state->tab == TAB_TRAINS) {
         tui_draw_trains(state, rows, cols);
+    } else if (state->tab == TAB_CREATE) {
+        tui_draw_create(state, rows, cols);
+    } else if (state->tab == TAB_STATIONS) {
+        tui_draw_stations(state, rows, cols);
     } else if (state->tab == TAB_GROUPS) {
         tui_draw_groups(state, rows, cols);
     } else {
@@ -923,83 +2040,6 @@ static int tui_copy_field(char *dest, size_t size, const char *src)
     return 0;
 }
 
-// 按表单输入并新增一个车次。
-static void tui_add_train(TuiState *state)
-{
-    char id[64];
-    char from[64];
-    char to[64];
-    char depart[32];
-    char arrive[32];
-    char seats_text[32];
-    char *end = nullptr;
-    Train train;
-    RailsysError error;
-    long seats;
-
-    if (!tui_read_line("车次编号（留空取消）: ", id, (int)sizeof(id)) ||
-        id[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-    if (!tui_read_line("出发站: ", from, (int)sizeof(from)) ||
-        from[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-    if (!tui_read_line("到达站: ", to, (int)sizeof(to)) ||
-        to[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-    if (!tui_read_line("出发时间 (HH:MM): ", depart,
-                       (int)sizeof(depart)) ||
-        depart[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-    if (!tui_read_line("到达时间 (HH:MM): ", arrive,
-                       (int)sizeof(arrive)) ||
-        arrive[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-    if (!tui_read_line("座席数: ", seats_text,
-                       (int)sizeof(seats_text)) ||
-        seats_text[0] == '\0') {
-        tui_set_message(state, 0, "已取消新增车次");
-        return;
-    }
-
-    if (tui_copy_field(train.id, sizeof(train.id), id) != 0 ||
-        tui_copy_field(train.from, sizeof(train.from), from) != 0 ||
-        tui_copy_field(train.to, sizeof(train.to), to) != 0 ||
-        tui_copy_field(train.depart, sizeof(train.depart), depart) != 0 ||
-        tui_copy_field(train.arrive, sizeof(train.arrive), arrive) != 0) {
-        tui_set_message(state, 1, "字段长度超过限制，未新增车次");
-        return;
-    }
-
-    seats = strtol(seats_text, &end, 10);
-    if (end == seats_text || *end != '\0' ||
-        seats <= 0 || seats > INT_MAX) {
-        tui_set_message(state, 1, "座席数必须是正整数");
-        return;
-    }
-    train.seats = (int)seats;
-
-    if (service_train_add(state->core, &train, &error) != 0) {
-        tui_report_error(state, &error);
-        return;
-    }
-
-    state->filter_from[0] = '\0';
-    state->filter_to[0] = '\0';
-    state->train_selected = state->core->trains.length - 1;
-    state->train_scroll = 0;
-    tui_set_message(state, 0, "已新增车次 %s", train.id);
-}
-
 // 按表单修改当前选中车次的非编号字段。
 static void tui_edit_train(TuiState *state)
 {
@@ -1010,8 +2050,6 @@ static void tui_edit_train(TuiState *state)
     RailsysError error;
     char prompt[192];
     char input[64];
-    char *end = nullptr;
-    long seats;
     int changed = 0;
 
     if (index < 0) {
@@ -1030,7 +2068,9 @@ static void tui_edit_train(TuiState *state)
     }
     if (input[0] != '\0') {
         if (tui_copy_field(updated.from, sizeof(updated.from),
-                           input) != 0) {
+                           input) != 0 ||
+            tui_copy_field(updated.current_station,
+                           sizeof(updated.current_station), input) != 0) {
             tui_set_message(state, 1, "起点字段过长，未修改");
             return;
         }
@@ -1081,23 +2121,6 @@ static void tui_edit_train(TuiState *state)
         changed = 1;
     }
 
-    snprintf(prompt, sizeof(prompt), "座席数 [%d]（回车保留）: ",
-             original.seats);
-    if (!tui_read_line(prompt, input, (int)sizeof(input))) {
-        tui_set_message(state, 0, "已取消修改车次");
-        return;
-    }
-    if (input[0] != '\0') {
-        seats = strtol(input, &end, 10);
-        if (end == input || *end != '\0' ||
-            seats <= 0 || seats > INT_MAX) {
-            tui_set_message(state, 1, "座席数必须是正整数，未修改");
-            return;
-        }
-        updated.seats = (int)seats;
-        changed = 1;
-    }
-
     if (!changed) {
         tui_set_message(state, 0, "车次内容未变化");
         return;
@@ -1137,35 +2160,30 @@ static void tui_delete_train(TuiState *state)
     tui_set_message(state, 0, "已删除车次 %s", id);
 }
 
-// 按起点或终点设置车次筛选条件。
-static void tui_filter_train(TuiState *state, int by_from)
+// 分项设置车次筛选；直接回车留空表示该项不筛选。
+static void tui_filter_train(TuiState *state)
 {
-    char buffer[64];
-    const char *prompt;
-    char *target;
-    size_t target_size;
+    char from[32];
+    char to[32];
+    char id[16];
 
-    if (by_from) {
-        prompt = "按起点筛选（留空清除）: ";
-        target = state->filter_from;
-        target_size = sizeof(state->filter_from);
-    } else {
-        prompt = "按终点筛选（留空清除）: ";
-        target = state->filter_to;
-        target_size = sizeof(state->filter_to);
-    }
-
-    if (!tui_read_line(prompt, buffer, (int)sizeof(buffer))) {
+    if (!tui_read_line("起点筛选（留空跳过）: ",
+                       from, (int)sizeof(from)) ||
+        !tui_read_line("终点筛选（留空跳过）: ",
+                       to, (int)sizeof(to)) ||
+        !tui_read_line("ID 筛选（留空跳过）: ",
+                       id, (int)sizeof(id))) {
         return;
     }
-    if (strlen(buffer) >= target_size) {
-        tui_set_message(state, 1, "筛选条件过长");
-        return;
-    }
-    (void)tui_copy_field(target, target_size, buffer);
+    (void)tui_copy_field(state->filter_from,
+                         sizeof(state->filter_from), from);
+    (void)tui_copy_field(state->filter_to,
+                         sizeof(state->filter_to), to);
+    (void)tui_copy_field(state->filter_id,
+                         sizeof(state->filter_id), id);
     state->train_selected = 0;
     state->train_scroll = 0;
-    tui_set_message(state, 0, by_from ? "已更新起点筛选" : "已更新终点筛选");
+    tui_set_message(state, 0, "筛选已更新");
 }
 
 // 清除车次筛选条件。
@@ -1173,191 +2191,375 @@ static void tui_clear_filters(TuiState *state)
 {
     state->filter_from[0] = '\0';
     state->filter_to[0] = '\0';
+    state->filter_id[0] = '\0';
     state->train_selected = 0;
     state->train_scroll = 0;
     tui_set_message(state, 0, "已清除筛选条件");
 }
 
-// 读取 1..SEAT_TOTAL 的座位数；成功返回 1，取消返回 0，失败返回 -1。
-static int tui_read_seat_count(TuiState *state, const char *prompt,
-                               int *seat_count)
+// 分项设置创建页筛选；直接回车留空表示该项不筛选。
+static void tui_filter_create(TuiState *state)
 {
-    char text[32];
-    char *end = nullptr;
-    long value;
+    char from[32];
+    char to[32];
+    char id[16];
 
-    if (!tui_read_line(prompt, text, (int)sizeof(text)) ||
-        text[0] == '\0') {
-        tui_set_message(state, 0, "已取消");
-        return 0;
+    if (!tui_read_line("起点筛选（留空跳过）: ",
+                       from, (int)sizeof(from)) ||
+        !tui_read_line("终点筛选（留空跳过）: ",
+                       to, (int)sizeof(to)) ||
+        !tui_read_line("ID 筛选（留空跳过）: ",
+                       id, (int)sizeof(id))) {
+        return;
     }
-    value = strtol(text, &end, 10);
-    if (end == text || *end != '\0' ||
-        value < 1 || value > SEAT_TOTAL) {
-        tui_set_message(state, 1, "座位数必须在 1-%d 之间", SEAT_TOTAL);
-        return -1;
-    }
-    *seat_count = (int)value;
-    return 1;
+    (void)tui_copy_field(state->create_filter_from,
+                         sizeof(state->create_filter_from), from);
+    (void)tui_copy_field(state->create_filter_to,
+                         sizeof(state->create_filter_to), to);
+    (void)tui_copy_field(state->create_filter_id,
+                         sizeof(state->create_filter_id), id);
+    state->create_selected = 0;
+    state->create_scroll = 0;
+    tui_set_message(state, 0, "创建页筛选已更新");
 }
 
-// 新建车次编组，自动生成默认车厢 C1。
+// 清除创建页筛选。
+static void tui_clear_create_filter(TuiState *state)
+{
+    state->create_filter_from[0] = '\0';
+    state->create_filter_to[0] = '\0';
+    state->create_filter_id[0] = '\0';
+    state->create_selected = 0;
+    state->create_scroll = 0;
+    tui_set_message(state, 0, "已清除创建页筛选");
+}
+
+// 弹出车厢类型列表，使用上下键选择，成功返回类型指针。
+static const CoachType *tui_pick_coach_type(TuiState *state)
+{
+    const char *items[MAX_COACH_TYPES];
+    char text[MAX_COACH_TYPES][64];
+    int count = state->core->coach_types.length;
+    int i;
+    int picked;
+
+    if (count == 0) {
+        tui_set_message(state, 1, "暂无车厢类型");
+        return nullptr;
+    }
+    for (i = 0; i < count; ++i) {
+        const CoachType *type = &state->core->coach_types.data[i];
+
+        snprintf(text[i], sizeof(text[i]), "%-12s %3d 座",
+                 type->name, type->capacity);
+        items[i] = text[i];
+    }
+    picked = tui_pick_index("选择车厢类型", items, count);
+    if (picked < 0) {
+        return nullptr;
+    }
+    return &state->core->coach_types.data[picked];
+}
+
+// 从当前日期已有车次中选择一个尚未编组的车次。
+static const Train *tui_pick_ungrouped_train(TuiState *state)
+{
+    int matches[MAX_TRAINS];
+    const char *items[MAX_TRAINS];
+    char text[MAX_TRAINS][96];
+    int count = 0;
+    int i;
+    int picked;
+
+    for (i = 0; i < state->core->trains.length; ++i) {
+        const Train *train = &state->core->trains.data[i];
+
+        if (group_find(state->core->groups, state->core->group_count,
+                       train->id) == nullptr) {
+            matches[count] = i;
+            snprintf(text[count], sizeof(text[count]), "%-8s %s -> %s",
+                     train->id, train->from, train->to);
+            items[count] = text[count];
+            ++count;
+        }
+    }
+    if (count == 0) {
+        tui_set_message(state, 1, "没有未编组车次，请先创建车次");
+        return nullptr;
+    }
+    picked = tui_pick_index("选择未编组车次", items, count);
+    if (picked < 0) {
+        return nullptr;
+    }
+    return &state->core->trains.data[matches[picked]];
+}
+
+// 选择编组方式：1 模板编组，0 自定义编组，-1 取消。
+static int tui_pick_group_mode(TuiState *state)
+{
+    const char *items[2] = {"模板编组", "自定义编组"};
+    int picked;
+
+    (void)state;
+    picked = tui_pick_index("选择编组方式", items, 2);
+    if (picked < 0) {
+        return -1;
+    }
+    return picked == 0 ? 1 : 0;
+}
+
+// 选择一个模板编组；模板为空时提示并返回 nullptr。
+static const FormationTemplate *tui_pick_template(TuiState *state)
+{
+    const char *items[MAX_FORMATION_TEMPLATES];
+    char text[MAX_FORMATION_TEMPLATES][64];
+    int count = state->core->formation_templates.length;
+    int i;
+    int picked;
+
+    if (count == 0) {
+        tui_set_message(state, 1, "暂无模板编组，请使用自定义编组");
+        return nullptr;
+    }
+    for (i = 0; i < count; ++i) {
+        const FormationTemplate *tmpl =
+            &state->core->formation_templates.data[i];
+
+        snprintf(text[i], sizeof(text[i]), "%s", tmpl->name);
+        items[i] = text[i];
+    }
+    picked = tui_pick_index("选择模板编组", items, count);
+    if (picked < 0) {
+        return nullptr;
+    }
+    return &state->core->formation_templates.data[picked];
+}
+
+// 按模板一次性创建整列编组；失败时回滚已创建车厢。
+static int tui_apply_template(TuiState *state, const char *train_id,
+                              const FormationTemplate *tmpl,
+                              RailsysError *error)
+{
+    int i;
+
+    for (i = 0; i < tmpl->coach_count; ++i) {
+        char coach_id[32];
+
+        group_format_coach_id(i + 1, coach_id, sizeof(coach_id));
+        if (i == 0) {
+            if (service_group_create(state->core, train_id,
+                                     tmpl->type_ids[i], error) != 0) {
+                return -1;
+            }
+        } else if (service_group_add_coach(state->core, train_id,
+                                           coach_id, tmpl->type_ids[i],
+                                           error) != 0) {
+            int j;
+            for (j = i; j >= 1; --j) {
+                char rollback_id[32];
+                group_format_coach_id(j + 1, rollback_id,
+                                      sizeof(rollback_id));
+                (void)service_group_del_coach(state->core, train_id,
+                                              rollback_id, error);
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// 为未编组车次新建编组，可选择模板或自定义。
 static void tui_add_group(TuiState *state)
 {
-    char train_id[64];
-    int seat_count;
+    const Train *train = tui_pick_ungrouped_train(state);
+    int mode;
     RailsysError error;
 
-    if (!tui_read_line("车次编号（留空取消）: ", train_id,
-                       (int)sizeof(train_id)) ||
-        train_id[0] == '\0') {
+    if (train == nullptr) {
+        return;
+    }
+    mode = tui_pick_group_mode(state);
+    if (mode < 0) {
         tui_set_message(state, 0, "已取消新建编组");
         return;
     }
-    if (strlen(train_id) >= sizeof(state->core->groups[0].train_id)) {
-        tui_set_message(state, 1, "车次编号过长");
+    if (mode == 1) {
+        const FormationTemplate *tmpl = tui_pick_template(state);
+        if (tmpl == nullptr) {
+            return;
+        }
+        if (tui_apply_template(state, train->id, tmpl, &error) != 0) {
+            tui_report_error(state, &error);
+            return;
+        }
+        state->group_selected = state->core->group_count - 1;
+        state->group_coach_selected = 0;
+        state->seat_selected = 0;
+        tui_set_message(state, 0, "已为 %s 应用模板 %s（%d 节）",
+                        train->id, tmpl->name, tmpl->coach_count);
         return;
     }
-    if (group_find(state->core->groups, state->core->group_count, train_id) != nullptr) {
-        tui_set_message(state, 1, "该车次已有编组");
-        return;
+    {
+        const CoachType *type = tui_pick_coach_type(state);
+        if (type == nullptr) {
+            tui_set_message(state, 0, "已取消新建编组");
+            return;
+        }
+        if (service_group_create(state->core, train->id, type->id,
+                                 &error) != 0) {
+            tui_report_error(state, &error);
+            return;
+        }
+        state->group_selected = state->core->group_count - 1;
+        state->group_coach_selected = 0;
+        state->seat_selected = 0;
+        tui_set_message(state, 0, "已为 %s 新建编组 C1（%s，%d 座）",
+                        train->id, type->name, type->capacity);
     }
-    if (tui_read_seat_count(state, "C1 座位数（1-60，留空取消）: ",
-                            &seat_count) != 1) {
-        return;
-    }
-    if (service_group_create(state->core, train_id, seat_count,
-                             &error) != 0) {
-        tui_report_error(state, &error);
-        return;
-    }
-
-    state->group_selected = state->core->group_count - 1;
-    state->group_coach_selected = 0;
-    state->seat_selected = 0;
-    tui_set_message(state, 0, "已为 %s 新建编组 C1（%d 座）",
-                    train_id, seat_count);
 }
 
 // 向当前选中编组追加一节车厢。
 static void tui_add_coach(TuiState *state)
 {
     Group *group = tui_selected_group(state);
-    char coach_id[64];
-    int seat_count;
+    char coach_id[16];
     RailsysError error;
 
     if (group == nullptr) {
         tui_set_message(state, 1, "请先新建或选择编组");
         return;
     }
-    if (!tui_read_line("车厢编号（留空取消）: ", coach_id,
-                       (int)sizeof(coach_id)) ||
-        coach_id[0] == '\0') {
-        tui_set_message(state, 0, "已取消添加车厢");
-        return;
-    }
-    if (strlen(coach_id) >= sizeof(((Coach *)0)->id)) {
-        tui_set_message(state, 1, "车厢编号过长");
-        return;
-    }
-    if (group_find_coach(group, coach_id) != nullptr) {
-        tui_set_message(state, 1, "该车厢已存在");
-        return;
-    }
-    if (tui_read_seat_count(state, "座位数（1-60，留空取消）: ",
-                            &seat_count) != 1) {
-        return;
-    }
-    if (service_group_add_coach(state->core, group->train_id, coach_id,
-                                seat_count, &error) != 0) {
-        tui_report_error(state, &error);
-        return;
+    group_format_coach_id(group_next_coach_number(group),
+                          coach_id, sizeof(coach_id));
+    {
+        const CoachType *type = tui_pick_coach_type(state);
+        if (type == nullptr) {
+            tui_set_message(state, 0, "已取消添加车厢");
+            return;
+        }
+        if (service_group_add_coach(state->core, group->train_id,
+                                    coach_id, type->id,
+                                    &error) != 0) {
+            tui_report_error(state, &error);
+            return;
+        }
+        tui_set_message(state, 0, "已为 %s 添加车厢 %s（%s，%d 座）",
+                        group->train_id, coach_id, type->name,
+                        type->capacity);
     }
 
     state->group_coach_selected = tui_group_coach_count(group) - 1;
     state->seat_selected = 0;
-    tui_set_message(state, 0, "已为 %s 添加车厢 %s（%d 座）",
-                    group->train_id, coach_id, seat_count);
+}
+
+// 修改当前选中车厢的类型。
+static void tui_change_coach_type(TuiState *state)
+{
+    Group *group = tui_selected_group(state);
+    Coach *coach = tui_selected_coach(state);
+    const CoachType *type;
+    RailsysError error;
+
+    if (group == nullptr || coach == nullptr) {
+        tui_set_message(state, 1, "请先选择一节车厢");
+        return;
+    }
+    type = tui_pick_coach_type(state);
+    if (type == nullptr) {
+        tui_set_message(state, 0, "已取消修改车厢类型");
+        return;
+    }
+    if (service_group_update_coach_type(state->core, group->train_id,
+                                        coach->id, type->id,
+                                        &error) != 0) {
+        tui_report_error(state, &error);
+        return;
+    }
+    state->seat_selected = 0;
+    state->seat_row_scroll = 0;
+    tui_set_message(state, 0, "已将 %s / %s 改为 %s（%d 座）",
+                    group->train_id, coach->id, type->name,
+                    type->capacity);
 }
 
 // 删除当前选中的车厢；删掉最后一节时同时删除编组。
 static void tui_delete_coach(TuiState *state)
 {
     Group *group = tui_selected_group(state);
-    Coach *coach = tui_selected_coach(state);
     char train_id[16];
     char coach_id[16];
     char question[128];
     RailsysError error;
 
-    if (group == nullptr || coach == nullptr) {
-        tui_set_message(state, 1, "没有选中的车厢");
+    if (group == nullptr || group->tail == nullptr) {
+        tui_set_message(state, 1, "没有可出栈的车厢");
         return;
     }
     snprintf(train_id, sizeof(train_id), "%s", group->train_id);
-    snprintf(coach_id, sizeof(coach_id), "%s", coach->id);
+    snprintf(coach_id, sizeof(coach_id), "%s", group->tail->id);
     snprintf(question, sizeof(question),
-             "确认删除 %s / %s 车厢？[y/N]: ", train_id, coach_id);
+             "栈顶车厢为 %s，确认出栈？[y/N]: ", coach_id);
     if (!tui_confirm(question)) {
-        tui_set_message(state, 0, "已取消删除车厢");
+        tui_set_message(state, 0, "已取消出栈");
         return;
     }
-
-    if (service_group_del_coach(state->core, train_id, coach_id,
-                                &error) != 0) {
+    if (service_group_pop_coach(state->core, train_id, coach_id,
+                                sizeof(coach_id), &error) != 0) {
         tui_report_error(state, &error);
         return;
     }
-
     state->group_coach_selected = 0;
     state->group_coach_scroll = 0;
     state->seat_selected = 0;
     if (state->core->group_count == 0) {
         state->group_selected = 0;
         state->group_scroll = 0;
-        tui_set_message(state, 0, "已删除 %s 的最后一节车厢，编组已移除",
-                        train_id);
+        tui_set_message(state, 0, "已弹出 %s，编组已清空", train_id);
     } else {
         if (state->group_selected >= state->core->group_count) {
             state->group_selected = state->core->group_count - 1;
         }
-        tui_set_message(state, 0, "已删除 %s 的车厢 %s",
+        tui_set_message(state, 0, "已弹出 %s 的栈顶车厢 %s",
                         train_id, coach_id);
     }
 }
 
-// 为当前选中的车厢分配一个座席并保存状态。
+// 分配当前选中的空闲座席并保存状态。
 static void tui_allocate_one(TuiState *state)
 {
     Group *group = tui_selected_group(state);
     Coach *coach = tui_selected_coach(state);
-    char ids[SEAT_TOTAL][8];
     RailsysError error;
-    int allocated = 0;
-    int i;
+    char seat_id[8];
+    int index = state->seat_selected;
 
     if (group == nullptr || coach == nullptr) {
         tui_set_message(state, 1, "请先在编组页选择车厢");
         return;
     }
-    if (service_seat_alloc(state->core, group->train_id, coach->id, 1,
-                           ids, SEAT_TOTAL, &allocated, &error) != 0) {
+    if (coach->seats.capacity == 0) {
+        tui_set_message(state, 1, "餐车不载客，不能分配座席");
+        return;
+    }
+    if (index < 0 || index >= coach->seats.capacity) {
+        tui_set_message(state, 1, "没有选中的座席");
+        return;
+    }
+    if (coach->seats.slots[index].used != 0) {
+        tui_set_message(state, 1, "座席 %s 已被占用",
+                        coach->seats.slots[index].id);
+        return;
+    }
+    snprintf(seat_id, sizeof(seat_id), "%s",
+             coach->seats.slots[index].id);
+    if (service_seat_alloc_selected(state->core, group->train_id,
+                                    coach->id, seat_id,
+                                    &error) != 0) {
         tui_report_error(state, &error);
         return;
     }
-    if (allocated == 0) {
-        tui_set_message(state, 1, "该车厢座席已满，无法继续分配");
-        return;
-    }
-    for (i = 0; i < coach->seats.capacity; ++i) {
-        if (strcmp(coach->seats.slots[i].id, ids[0]) == 0) {
-            state->seat_selected = i;
-            break;
-        }
-    }
-    tui_set_message(state, 0, "已为 %s / %s 分配座席 %s",
-                    group->train_id, coach->id, ids[0]);
+    tui_set_message(state, 0, "已为 %s / %s 分配选中座席 %s",
+                    group->train_id, coach->id, seat_id);
 }
 
 // 为当前选中车厢按指定数量连续分配座席并保存状态。
@@ -1376,6 +2578,10 @@ static void tui_allocate_many(TuiState *state)
 
     if (group == nullptr || coach == nullptr) {
         tui_set_message(state, 1, "请先在编组页选择车厢");
+        return;
+    }
+    if (coach->seats.capacity == 0) {
+        tui_set_message(state, 1, "餐车不载客，不能分配座席");
         return;
     }
     if (!tui_read_line("要分配的座席数量（留空取消）: ", text,
@@ -1431,6 +2637,10 @@ static void tui_release_seat(TuiState *state)
 
     if (group == nullptr || coach == nullptr) {
         tui_set_message(state, 1, "请先在编组页选择车厢");
+        return;
+    }
+    if (coach->seats.capacity == 0) {
+        tui_set_message(state, 1, "餐车不载客，没有可释放的座席");
         return;
     }
     if (index < 0 || index >= coach->seats.capacity) {
@@ -1532,6 +2742,53 @@ static void tui_go_today(TuiState *state)
     tui_switch_date(state, today);
 }
 
+// 打开时间调整：支持 +1h/-30m/+10s，R 读取本机现实时间。
+static void tui_prompt_time(TuiState *state)
+{
+    char input[64];
+    char time_text[16];
+    const char *p;
+    const char *end;
+    long delta;
+
+    if (!tui_read_line("时间调整（+1h/-30m/+10s；R=现实时间，留空取消）: ",
+                       input, (int)sizeof(input))) {
+        return;
+    }
+    p = input;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p == '\0') {
+        tui_set_message(state, 0, "未调整时间");
+        return;
+    }
+    end = p + strlen(p);
+    while (end > p &&
+           (end[-1] == ' ' || end[-1] == '\t')) {
+        --end;
+    }
+    if (end == p + 1 && tolower((unsigned char)*p) == 'r') {
+        tui_clock_reset(state);
+        tui_clock_text(state, time_text, sizeof(time_text));
+        tui_set_message(state, 0, "已调整至现实时间 %s", time_text);
+        return;
+    }
+    if (tui_parse_time_delta(input, &delta) != 1) {
+        tui_set_message(state, 1,
+                        "时间格式错误，示例：+1h、-30m、+10s");
+        return;
+    }
+    if (delta == 0) {
+        tui_set_message(state, 0, "时间未变化");
+        return;
+    }
+    state->clock_now += delta;
+    state->clock_last_real = time(nullptr);
+    tui_clock_text(state, time_text, sizeof(time_text));
+    tui_set_message(state, 0, "时间调整为 %s", time_text);
+}
+
 // 处理车次页面的键盘操作。
 static void tui_handle_train_key(TuiState *state, int key)
 {
@@ -1549,12 +2806,6 @@ static void tui_handle_train_key(TuiState *state, int key)
             ++state->train_selected;
         }
         break;
-    case 'a':
-    case 'A':
-        if (tui_require_edit(state)) {
-            tui_add_train(state);
-        }
-        break;
     case 'd':
     case 'D':
         if (tui_require_edit(state)) {
@@ -1569,15 +2820,100 @@ static void tui_handle_train_key(TuiState *state, int key)
         break;
     case 'f':
     case 'F':
-        tui_filter_train(state, 1);
-        break;
-    case 't':
-    case 'T':
-        tui_filter_train(state, 0);
+        tui_filter_train(state);
         break;
     case 'c':
     case 'C':
         tui_clear_filters(state);
+        break;
+    default:
+        break;
+    }
+}
+
+// 处理站点页面的键盘操作。
+static void tui_handle_station_key(TuiState *state, int key)
+{
+    int visible[MAX_STATIONS];
+    int count = tui_visible_stations(state, visible,
+                                     state->station_filter_city,
+                                     state->station_filter_station);
+
+    switch (key) {
+    case KEY_UP:
+        if (state->station_selected > 0) {
+            --state->station_selected;
+        }
+        break;
+    case KEY_DOWN:
+        if (state->station_selected + 1 < count) {
+            ++state->station_selected;
+        }
+        break;
+    case 'f':
+    case 'F':
+        {
+            char city[32];
+            char station[32];
+
+            if (!tui_read_line("站点筛选（留空跳过）: ", station,
+                               (int)sizeof(station)) ||
+                !tui_read_line("城市筛选（留空跳过）: ", city,
+                               (int)sizeof(city))) {
+                break;
+            }
+            (void)tui_copy_field(state->station_filter_city,
+                                 sizeof(state->station_filter_city),
+                                 city);
+            (void)tui_copy_field(state->station_filter_station,
+                                 sizeof(state->station_filter_station),
+                                 station);
+            state->station_selected = 0;
+            state->station_scroll = 0;
+            tui_set_message(state, 0, "站点筛选已更新");
+        }
+        break;
+    case 'c':
+    case 'C':
+        state->station_filter_city[0] = '\0';
+        state->station_filter_station[0] = '\0';
+        state->station_selected = 0;
+        state->station_scroll = 0;
+        tui_set_message(state, 0, "已清除站点筛选");
+        break;
+    default:
+        break;
+    }
+}
+
+// 处理创建车次页面的键盘操作。
+static void tui_handle_create_key(TuiState *state, int key)
+{
+    int visible[MAX_TRAINS];
+    int count = tui_visible_templates(state, visible);
+
+    switch (key) {
+    case KEY_UP:
+        if (state->create_selected > 0) {
+            --state->create_selected;
+        }
+        break;
+    case KEY_DOWN:
+        if (state->create_selected + 1 < count) {
+            ++state->create_selected;
+        }
+        break;
+    case '\r':
+    case '\n':
+        tui_create_from_template(state);
+        break;
+    case 'f':
+    case 'F':
+        tui_filter_create(state);
+        break;
+    case 'c':
+    case 'C':
+        tui_clear_create_filter(state);
         break;
     default:
         break;
@@ -1619,6 +2955,16 @@ static void tui_handle_group_key(TuiState *state, int key)
         }
         state->seat_selected = 0;
         break;
+    case '\r':
+    case '\n':
+        if (group != nullptr && count > 0) {
+            state->seat_selected = 0;
+            state->seat_row_scroll = 0;
+            state->tab = TAB_SEATS;
+        } else {
+            tui_set_message(state, 1, "请先选择一节车厢");
+        }
+        break;
     case 'a':
     case 'A':
         if (tui_require_edit(state)) {
@@ -1629,6 +2975,12 @@ static void tui_handle_group_key(TuiState *state, int key)
     case 'C':
         if (tui_require_edit(state)) {
             tui_add_coach(state);
+        }
+        break;
+    case 'e':
+    case 'E':
+        if (tui_require_edit(state)) {
+            tui_change_coach_type(state);
         }
         break;
     case 'd':
@@ -1647,25 +2999,27 @@ static void tui_handle_seat_key(TuiState *state, int key)
 {
     Coach *coach = tui_selected_coach(state);
     int capacity = (coach != nullptr) ? coach->seats.capacity : 0;
+    int columns = (coach != nullptr && coach->columns > 0)
+                  ? coach->columns : 1;
 
     switch (key) {
     case KEY_UP:
-        if (state->seat_selected >= 10) {
-            state->seat_selected -= 10;
+        if (state->seat_selected >= columns) {
+            state->seat_selected -= columns;
         }
         break;
     case KEY_DOWN:
-        if (state->seat_selected + 10 < capacity) {
-            state->seat_selected += 10;
+        if (state->seat_selected + columns < capacity) {
+            state->seat_selected += columns;
         }
         break;
     case KEY_LEFT:
-        if (state->seat_selected % 10 != 0) {
+        if (state->seat_selected % columns != 0) {
             --state->seat_selected;
         }
         break;
     case KEY_RIGHT:
-        if (state->seat_selected % 10 != 9 &&
+        if (state->seat_selected % columns != columns - 1 &&
             state->seat_selected + 1 < capacity) {
             ++state->seat_selected;
         }
@@ -1702,7 +3056,9 @@ int run_tui(RailsysState *core)
     memset(&state, 0, sizeof(state));
     state.core = core;
     state.tab = TAB_TRAINS;
-    tui_set_message(&state, 0, "就绪：Tab 切换页面，Q 退出");
+    state.clock_now = time(nullptr);
+    state.clock_last_real = state.clock_now;
+    tui_set_message(&state, 0, "就绪：Tab/q 切换页面，T 调时，Esc 退出");
 
     if (tui_terminal_enter() != 0) {
         return 1;
@@ -1710,19 +3066,34 @@ int run_tui(RailsysState *core)
 
     tui_draw(&state);
     while (!g_stop) {
-        key = tui_read_key();
+        key = tui_read_key(1000);
+        tui_clock_tick(&state);
         if (g_stop) {
             break;
         }
         if (key == KEY_NONE) {
             if (g_resize) {
                 g_resize = 0;
-                tui_draw(&state);
             }
+            tui_draw(&state);
             continue;
         }
-        if (key == 3 || key == 'q' || key == 'Q') {
+        if (key == KEY_ESC || key == 3) {
             break;
+        }
+        if (key == 'q' || key == 'Q') {
+            if (state.tab == TAB_SEATS) {
+                state.tab = TAB_GROUPS;
+            } else {
+                state.tab = (state.tab + TAB_COUNT - 1) % TAB_COUNT;
+            }
+            tui_draw(&state);
+            continue;
+        }
+        if (key == 't' || key == 'T') {
+            tui_prompt_time(&state);
+            tui_draw(&state);
+            continue;
         }
         if (key == '[') {
             tui_step_date(&state, -1);
@@ -1733,9 +3104,19 @@ int run_tui(RailsysState *core)
         } else if (key == 'h' || key == 'H') {
             tui_go_today(&state);
         } else if (key == '\t') {
-            state.tab = (state.tab + 1) % TAB_COUNT;
+            if (state.tab == TAB_SEATS) {
+                state.tab = TAB_GROUPS;
+            } else {
+                state.tab = (state.tab + 1) % TAB_COUNT;
+            }
+        } else if (state.tab == TAB_SEATS) {
+            tui_handle_seat_key(&state, key);
         } else if (state.tab == TAB_TRAINS) {
             tui_handle_train_key(&state, key);
+        } else if (state.tab == TAB_CREATE) {
+            tui_handle_create_key(&state, key);
+        } else if (state.tab == TAB_STATIONS) {
+            tui_handle_station_key(&state, key);
         } else if (state.tab == TAB_GROUPS) {
             tui_handle_group_key(&state, key);
         } else {

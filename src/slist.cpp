@@ -33,14 +33,61 @@ static void copy_id(char *dest, size_t size, const char *src)
     dest[len] = '\0';
 }
 
+// 按编号生成车厢名："1号车"、"2号车"。
+void group_format_coach_id(int number, char *out, size_t size)
+{
+    if (number < 1) {
+        number = 1;
+    }
+    snprintf(out, size, "%d号车", number);
+}
+
+// 从车厢名读取开头数字，无法解析时返回 0。
+static int coach_number_from_id(const char *coach_id)
+{
+    int value = 0;
+
+    while (*coach_id >= '0' && *coach_id <= '9') {
+        value = value * 10 + (*coach_id - '0');
+        if (value > 1000) {
+            return 0;
+        }
+        ++coach_id;
+    }
+    return value;
+}
+
+// 计算编组下一个可用车厢编号（栈顶编号 + 1）。
+int group_next_coach_number(const Group *group)
+{
+    const Coach *coach;
+    int maximum = 0;
+
+    if (group == nullptr) {
+        return 1;
+    }
+    for (coach = group->head; coach != nullptr; coach = coach->next) {
+        int value = coach_number_from_id(coach->id);
+
+        if (value > maximum) {
+            maximum = value;
+        }
+    }
+    return maximum + 1;
+}
+
 // 新建一节带独立座席池的车厢节点。
-static Coach *make_coach(const char *coach_id, int seat_count)
+static Coach *make_coach(const char *coach_id, const CoachType *type)
 {
     Coach *coach = new Coach;
 
     copy_id(coach->id, sizeof(coach->id), coach_id);
-    seat_init_count(&coach->seats, seat_count);
+    copy_id(coach->type_id, sizeof(coach->type_id), type->id);
+    coach->columns = type->columns;
+    coach->rows = type->rows;
     coach->next = nullptr;
+    seat_init_layout(&coach->seats, type->columns, type->rows,
+                     type->capacity);
     return coach;
 }
 
@@ -104,22 +151,22 @@ Coach *group_find_coach(Group *group, const char *coach_id)
 
 // 新建车次编组并自动生成默认车厢 C1，成功返回 0。
 int group_create_train(Group *groups, int *n, const char *train_id,
-                       int seat_count)
+                       const char *type_id,
+                       const CoachTypeList *types)
 {
     Group *group;
     Coach *coach;
+    const CoachType *type = coach_type_find(types, type_id);
 
-    if (seat_count < 1 || seat_count > SEAT_TOTAL) {
+    if (type == nullptr || group_find(groups, *n, train_id) != nullptr ||
+        *n >= MAX_GROUPS) {
         return -1;
     }
-    if (group_find(groups, *n, train_id) != nullptr) {
-        return -1;
+    {
+        char coach_id[16];
+        group_format_coach_id(1, coach_id, sizeof(coach_id));
+        coach = make_coach(coach_id, type);
     }
-    if (*n >= MAX_GROUPS) {
-        return -1;
-    }
-
-    coach = make_coach("C1", seat_count);
     group = &groups[*n];
     copy_id(group->train_id, sizeof(group->train_id), train_id);
     group->head = coach;
@@ -128,24 +175,58 @@ int group_create_train(Group *groups, int *n, const char *train_id,
     return 0;
 }
 
-// 向已有编组追加车厢，成功返回 0，失败返回 -1。
 int group_add_coach(Group *groups, int *n, const char *train_id,
-                    const char *coach_id, int seat_count)
+                    const char *coach_id, const char *type_id,
+                    const CoachTypeList *types)
 {
-    Group *group;
+    Group *group = group_find(groups, *n, train_id);
+    const CoachType *type = coach_type_find(types, type_id);
     Coach *coach;
 
-    if (seat_count < 1 || seat_count > SEAT_TOTAL) {
+    if (group == nullptr || type == nullptr ||
+        group_find_coach(group, coach_id) != nullptr) {
         return -1;
     }
-    group = group_find(groups, *n, train_id);
-    if (group == nullptr || group_find_coach(group, coach_id) != nullptr) {
-        return -1;
-    }
-
-    coach = make_coach(coach_id, seat_count);
+    coach = make_coach(coach_id, type);
     group->tail->next = coach;
     group->tail = coach;
+    return 0;
+}
+
+// 弹出栈顶车厢（最后添加的一节）；删空时删除整个编组。
+int group_pop_coach(Group *groups, int *n, const char *train_id,
+                    char *popped_id, size_t popped_size)
+{
+    Group *group = group_find(groups, *n, train_id);
+    Coach *coach;
+    Coach *previous = nullptr;
+    Coach *target;
+
+    if (group == nullptr || group->head == nullptr) {
+        return -1;
+    }
+    target = group->tail;
+    for (coach = group->head; coach != nullptr; coach = coach->next) {
+        if (coach->next == target) {
+            previous = coach;
+            break;
+        }
+    }
+    if (popped_id != nullptr && popped_size > 0) {
+        snprintf(popped_id, popped_size, "%s", target->id);
+    }
+    if (previous == nullptr) {
+        group->head = nullptr;
+        group->tail = nullptr;
+    } else {
+        previous->next = nullptr;
+        group->tail = previous;
+    }
+    delete target;
+    if (group->head == nullptr) {
+        *group = groups[*n - 1];
+        --(*n);
+    }
     return 0;
 }
 
@@ -202,7 +283,7 @@ int group_del_coach(Group *groups, int *n, const char *train_id,
     return 0;
 }
 
-// 兼容旧接口：追加一节默认 60 座车厢，成功返回 0。
+// 兼容旧接口：追加一节默认 80 座车厢，成功返回 0。
 int group_append(Group *groups, int n, const char *train_id,
                  const char *coach_id)
 {
@@ -221,7 +302,16 @@ int group_append(Group *groups, int n, const char *train_id,
         return -1;
     }
 
-    coach = make_coach(coach_id, SEAT_TOTAL);
+    {
+        CoachType fallback;
+        memset(&fallback, 0, sizeof(fallback));
+        copy_id(fallback.id, sizeof(fallback.id), "second_seat");
+        copy_id(fallback.name, sizeof(fallback.name), "二等座车");
+        fallback.columns = 5;
+        fallback.rows = 12;
+        fallback.capacity = 60;
+        coach = make_coach(coach_id, &fallback);
+    }
     if (group->head == nullptr) {
         group->head = coach;
         group->tail = coach;
@@ -284,7 +374,8 @@ void group_reset_seats(Group *groups, int n)
 }
 
 // 从 data/state/groups/groups.csv 装载编组，文件不存在时按空表处理。
-int group_load_state(Group *groups, int *n, RailsysError *error)
+int group_load_state(Group *groups, int *n,
+                     const CoachTypeList *types, RailsysError *error)
 {
     FILE *file;
     char line[160];
@@ -303,35 +394,32 @@ int group_load_state(Group *groups, int *n, RailsysError *error)
     while (fgets(line, sizeof(line), file) != nullptr) {
         char *train_id;
         char *coach_id;
-        char *seats_text;
+        char *type_text;
         char *extra;
-        char *end = nullptr;
-        long seats_value = SEAT_TOTAL;
+        const CoachType *type;
         Group *group;
         Coach *coach;
 
         ++line_no;
         train_id = strtok(line, ",\r\n");
         coach_id = strtok(nullptr, ",\r\n");
-        seats_text = strtok(nullptr, ",\r\n");
+        type_text = strtok(nullptr, ",\r\n");
         extra = strtok(nullptr, ",\r\n");
-        if (train_id == nullptr || coach_id == nullptr || extra != nullptr) {
+        if (train_id == nullptr || coach_id == nullptr ||
+            type_text == nullptr || extra != nullptr) {
             fclose(file);
             railsys_error_set(error,
                               "bad group state in %s at line %d",
                               kGroupStatePath, line_no);
             return -1;
         }
-        if (seats_text != nullptr) {
-            seats_value = strtol(seats_text, &end, 10);
-            if (end == seats_text || *end != '\0' ||
-                seats_value < 1 || seats_value > SEAT_TOTAL) {
-                fclose(file);
-                railsys_error_set(error,
-                                  "bad group state in %s at line %d",
-                                  kGroupStatePath, line_no);
-                return -1;
-            }
+        type = coach_type_find(types, type_text);
+        if (type == nullptr) {
+            fclose(file);
+            railsys_error_set(error,
+                              "unknown coach type in %s at line %d",
+                              kGroupStatePath, line_no);
+            return -1;
         }
 
         group = group_find(groups, *n, train_id);
@@ -355,7 +443,7 @@ int group_load_state(Group *groups, int *n, RailsysError *error)
             return -1;
         }
 
-        coach = make_coach(coach_id, (int)seats_value);
+        coach = make_coach(coach_id, type);
         if (group->head == nullptr) {
             group->head = coach;
             group->tail = coach;
@@ -393,8 +481,8 @@ int group_save_state(Group *groups, int n, RailsysError *error)
 
         for (coach = groups[i].head; coach != nullptr;
              coach = coach->next) {
-            if (fprintf(file, "%s,%s,%d\n", groups[i].train_id,
-                        coach->id, coach->seats.capacity) < 0) {
+            if (fprintf(file, "%s,%s,%s\n", groups[i].train_id,
+                        coach->id, coach->type_id) < 0) {
                 fclose(file);
                 railsys_error_set(error,
                                   "cannot write state file: %s",

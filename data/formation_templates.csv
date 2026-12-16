@@ -1,0 +1,8 @@
+template_id,template_name,types
+dg8,DG 8节标准短编组,business|first_seat|second_seat|dining|second_seat|second_seat|second_seat|second_seat
+dg16,DG 16节编组,business|first_seat|second_seat|dining|second_seat|second_seat|second_seat|second_seat|business|first_seat|second_seat|dining|second_seat|second_seat|second_seat|second_seat
+d18_sleeper,D 18节动卧编组,first_seat|second_seat|dining|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|second_sleeper|first_sleeper|first_sleeper
+c8,C 8节编组,first_seat|second_seat|second_seat|second_seat|second_seat|second_seat|second_seat|second_seat
+c4,C 4节编组,second_seat|second_seat|second_seat|second_seat
+k18,K 18节编组,baggage|second_seat|second_seat|second_seat|second_seat|dining|soft_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|second_seat|second_seat|second_seat|second_seat|crew_dorm
+k19,K 19节编组,baggage|second_seat|second_seat|second_seat|second_seat|dining|soft_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|hard_sleeper|second_seat|second_seat|second_seat|second_seat|crew_dorm

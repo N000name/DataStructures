@@ -6,10 +6,19 @@
 #include <cstring>
 
 // 按指定容量初始化座席池，并把座席串成空闲链表。
-void seat_init_count(SeatPool *pool, int capacity)
+void seat_init_layout(SeatPool *pool, int columns, int rows, int capacity)
 {
     int i;
+    int row;
+    int column;
+    int index = 0;
 
+    if (columns < 0) {
+        columns = 0;
+    }
+    if (rows < 0) {
+        rows = 0;
+    }
     if (capacity < 0) {
         capacity = 0;
     }
@@ -18,24 +27,51 @@ void seat_init_count(SeatPool *pool, int capacity)
     }
 
     for (i = 0; i < SEAT_TOTAL; ++i) {
-        snprintf(pool->slots[i].id, sizeof(pool->slots[i].id),
-                 "S%02d", i + 1);
+        pool->slots[i].id[0] = '\0';
         pool->slots[i].used = 0;
         pool->slots[i].next = -1;
     }
-    for (i = 0; i < capacity; ++i) {
-        pool->slots[i].next = (i + 1 < capacity) ? i + 1 : -1;
+    for (row = 1; row <= rows && index < capacity; ++row) {
+        for (column = 0; column < columns && index < capacity;
+             ++column) {
+            {
+                char text[16];
+                size_t len;
+
+                snprintf(text, sizeof(text), "%d%c",
+                         row, (char)('A' + column));
+                len = strlen(text);
+                if (len >= sizeof(pool->slots[index].id)) {
+                    len = sizeof(pool->slots[index].id) - 1;
+                }
+                memcpy(pool->slots[index].id, text, len);
+                pool->slots[index].id[len] = '\0';
+            }
+            pool->slots[index].next =
+                (index + 1 < capacity) ? index + 1 : -1;
+            ++index;
+        }
     }
 
     pool->capacity = capacity;
+    pool->columns = columns;
+    pool->rows = rows;
     pool->free_head = (capacity > 0) ? 0 : -1;
     pool->used_head = -1;
 }
 
-// 初始化座席池，默认把所有 60 个座席串成空闲链表。
+void seat_init_count(SeatPool *pool, int capacity)
+{
+    int columns = 5;
+    int rows = (capacity + columns - 1) / columns;
+
+    seat_init_layout(pool, columns, rows, capacity);
+}
+
+// 初始化座席池，默认使用 5 列 × 12 排、60 座布局。
 void seat_init(SeatPool *pool)
 {
-    seat_init_count(pool, SEAT_TOTAL);
+    seat_init_layout(pool, 5, 12, 60);
 }
 
 // 将指定座席从空闲链表摘除并挂到已占用链表，成功返回 0。

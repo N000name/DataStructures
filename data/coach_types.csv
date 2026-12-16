@@ -1,0 +1,11 @@
+type_id,type_name,class,sleeper,seats_per_row_min,seats_per_row_max,rows,row_parity,capacity,aisle_after,row_separator
+second_seat,二等座车,second,0,5,5,19,all,95,3,0
+second_sleeper,二等卧铺,second,1,3,3,22,even,66,3,2
+first_seat,一等座车,first,0,4,4,13,all,52,2,0
+first_sleeper,一等卧铺,first,1,2,2,16,even,32,2,2
+business,商务座车,business,0,2,3,2,all,5,1,0
+dining,餐车,dining,0,0,0,0,none,0,0,0
+hard_sleeper,硬卧,second,1,6,6,11,all,66,3,1
+soft_sleeper,软卧,first,1,4,4,8,all,32,2,1
+baggage,行李车,baggage,0,0,0,0,none,0,0,0
+crew_dorm,宿营车,crew,0,0,0,0,none,0,0,0

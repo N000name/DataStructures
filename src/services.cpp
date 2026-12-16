@@ -2,6 +2,7 @@
 
 #include "railsys.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 // 判断当前日期是否允许修改，不允许时写入错误文本。
@@ -13,6 +14,23 @@ static int require_editable(const RailsysState *state, RailsysError *error)
         return -1;
     }
     return 0;
+}
+
+// 判断当前日期是否已创建指定车次。
+static int require_train_created(const RailsysState *state,
+                                 const char *train_id,
+                                 RailsysError *error)
+{
+    int i;
+
+    for (i = 0; i < state->trains.length; ++i) {
+        if (strcmp(state->trains.data[i].id, train_id) == 0) {
+            return 0;
+        }
+    }
+    railsys_error_set(error, "train not created on this date: %s",
+                      train_id);
+    return -1;
 }
 
 // 同时保存编组定义和当前日期的座席占用状态。
@@ -61,12 +79,48 @@ void service_train_seat_stats(const RailsysState *state,
     stats->free = stats->total - stats->occupied;
 }
 
+// 校验车次站点和当前站规则。
+static int validate_train_stations(const RailsysState *state,
+                                   const Train *train,
+                                   RailsysError *error)
+{
+    if (station_find(&state->stations, train->from) == nullptr) {
+        railsys_error_set(error, "unknown origin station: %s",
+                          train->from);
+        return -1;
+    }
+    if (station_find(&state->stations, train->to) == nullptr) {
+        railsys_error_set(error, "unknown destination station: %s",
+                          train->to);
+        return -1;
+    }
+    if (station_find(&state->stations, train->current_station) == nullptr) {
+        railsys_error_set(error, "unknown current station: %s",
+                          train->current_station);
+        return -1;
+    }
+    if (strcmp(train->from, train->current_station) != 0) {
+        railsys_error_set(error,
+                          "current station must equal origin: %s != %s",
+                          train->current_station, train->from);
+        return -1;
+    }
+    return 0;
+}
+
 // 新增车次并保存状态，成功返回 0。
 int service_train_add(RailsysState *state, const Train *train,
                       RailsysError *error)
 {
     railsys_error_clear(error);
     if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (validate_train_stations(state, train, error) != 0) {
+        return -1;
+    }
+    if (seqlist_find_by_id(&state->trains, train->id) != nullptr) {
+        railsys_error_set(error, "train already exists: %s", train->id);
         return -1;
     }
     if (seqlist_add(&state->trains, train) != 0) {
@@ -110,43 +164,50 @@ int service_train_del(RailsysState *state, const char *id,
     return train_state_save(state, error);
 }
 
-// 新建编组（自动 C1）并保存编组/座席状态，成功返回 0。
+// 新建编组（自动 C1，固定 60 座）并保存状态，成功返回 0。
 int service_group_create(RailsysState *state, const char *train_id,
-                         int seat_count, RailsysError *error)
+                         const char *type_id, RailsysError *error)
 {
     railsys_error_clear(error);
+    if (coach_type_find(&state->coach_types, type_id) == nullptr) {
+        railsys_error_set(error, "unknown coach type: %s", type_id);
+        return -1;
+    }
     if (require_editable(state, error) != 0) {
         return -1;
     }
-    if (seat_count < 1 || seat_count > SEAT_TOTAL) {
-        railsys_error_set(error, "seat count must be 1-%d", SEAT_TOTAL);
+    if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
     if (group_find(state->groups, state->group_count, train_id) != nullptr) {
         railsys_error_set(error, "group already exists: %s", train_id);
         return -1;
     }
-    if (group_create_train(state->groups, &state->group_count, train_id,
-                           seat_count) != 0) {
+    if (group_create_train(state->groups, &state->group_count,
+                           train_id, type_id,
+                           &state->coach_types) != 0) {
         railsys_error_set(error, "group storage is full");
         return -1;
     }
     return save_group_and_seats(state, error);
 }
 
-// 向已有编组追加车厢并保存状态，成功返回 0。
+// 向已有编组追加固定 60 座车厢并保存状态，成功返回 0。
 int service_group_add_coach(RailsysState *state, const char *train_id,
-                            const char *coach_id, int seat_count,
+                            const char *coach_id, const char *type_id,
                             RailsysError *error)
 {
     Group *group;
 
     railsys_error_clear(error);
+    if (coach_type_find(&state->coach_types, type_id) == nullptr) {
+        railsys_error_set(error, "unknown coach type: %s", type_id);
+        return -1;
+    }
     if (require_editable(state, error) != 0) {
         return -1;
     }
-    if (seat_count < 1 || seat_count > SEAT_TOTAL) {
-        railsys_error_set(error, "seat count must be 1-%d", SEAT_TOTAL);
+    if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
     group = group_find(state->groups, state->group_count, train_id);
@@ -159,9 +220,92 @@ int service_group_add_coach(RailsysState *state, const char *train_id,
         return -1;
     }
     if (group_add_coach(state->groups, &state->group_count, train_id,
-                        coach_id, seat_count) != 0) {
+                        coach_id, type_id,
+                        &state->coach_types) != 0) {
         railsys_error_set(error, "cannot add coach: %s", coach_id);
         return -1;
+    }
+    return save_group_and_seats(state, error);
+}
+
+// 修改已有车厢类型，并清空该车厢在各日期的座席。
+int service_group_update_coach_type(RailsysState *state,
+                                    const char *train_id,
+                                    const char *coach_id,
+                                    const char *type_id,
+                                    RailsysError *error)
+{
+    Group *group;
+    Coach *coach;
+    const CoachType *type;
+
+    railsys_error_clear(error);
+    if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
+        return -1;
+    }
+    type = coach_type_find(&state->coach_types, type_id);
+    if (type == nullptr) {
+        railsys_error_set(error, "unknown coach type: %s", type_id);
+        return -1;
+    }
+    group = group_find(state->groups, state->group_count, train_id);
+    if (group == nullptr) {
+        railsys_error_set(error, "group not found: %s", train_id);
+        return -1;
+    }
+    coach = group_find_coach(group, coach_id);
+    if (coach == nullptr) {
+        railsys_error_set(error, "coach not found: %s", coach_id);
+        return -1;
+    }
+    snprintf(coach->type_id, sizeof(coach->type_id), "%s", type->id);
+    coach->columns = type->columns;
+    coach->rows = type->rows;
+    seat_init_layout(&coach->seats, type->columns, type->rows,
+                     type->capacity);
+    if (seat_state_purge_coach(train_id, coach_id, error) != 0) {
+        return -1;
+    }
+    return save_group_and_seats(state, error);
+}
+
+// 弹出栈顶车厢并保存状态。
+int service_group_pop_coach(RailsysState *state, const char *train_id,
+                            char *popped_id, size_t popped_size,
+                            RailsysError *error)
+{
+    RailsysError purge_error;
+    Group *group;
+
+    railsys_error_clear(error);
+    if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
+        return -1;
+    }
+    group = group_find(state->groups, state->group_count, train_id);
+    if (group == nullptr || group->tail == nullptr) {
+        railsys_error_set(error, "group not found: %s", train_id);
+        return -1;
+    }
+    if (popped_id != nullptr && popped_size > 0) {
+        snprintf(popped_id, popped_size, "%s", group->tail->id);
+    }
+    if (group_pop_coach(state->groups, &state->group_count, train_id,
+                        nullptr, 0) != 0) {
+        railsys_error_set(error, "cannot pop coach");
+        return -1;
+    }
+    if (popped_id != nullptr && popped_id[0] != '\0') {
+        if (seat_state_purge_coach(train_id, popped_id,
+                                   &purge_error) != 0) {
+            *error = purge_error;
+            return -1;
+        }
     }
     return save_group_and_seats(state, error);
 }
@@ -174,6 +318,9 @@ int service_group_del_coach(RailsysState *state, const char *train_id,
 
     railsys_error_clear(error);
     if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
     group = group_find(state->groups, state->group_count, train_id);
@@ -208,6 +355,9 @@ int service_seat_alloc(RailsysState *state, const char *train_id,
 
     railsys_error_clear(error);
     if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
     if (count <= 0 || ids == nullptr || allocated == nullptr ||
@@ -246,6 +396,41 @@ int service_seat_alloc(RailsysState *state, const char *train_id,
                            state->current_date, error);
 }
 
+// 分配指定车厢中的指定座席，成功返回 0。
+int service_seat_alloc_selected(RailsysState *state, const char *train_id,
+                                const char *coach_id, const char *seat_id,
+                                RailsysError *error)
+{
+    Group *group;
+    Coach *coach;
+
+    railsys_error_clear(error);
+    if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
+        return -1;
+    }
+    group = group_find(state->groups, state->group_count, train_id);
+    if (group == nullptr) {
+        railsys_error_set(error, "group not found: %s", train_id);
+        return -1;
+    }
+    coach = group_find_coach(group, coach_id);
+    if (coach == nullptr) {
+        railsys_error_set(error, "coach not found: %s", coach_id);
+        return -1;
+    }
+    if (seat_mark_used(&coach->seats, seat_id) != 0) {
+        railsys_error_set(error,
+                          "seat not found or already occupied: %s",
+                          seat_id);
+        return -1;
+    }
+    return seat_state_save(state->groups, state->group_count,
+                           state->current_date, error);
+}
+
 // 释放指定车厢中的座席并保存状态，成功返回 0。
 int service_seat_free(RailsysState *state, const char *train_id,
                       const char *coach_id, const char *seat_id,
@@ -256,6 +441,9 @@ int service_seat_free(RailsysState *state, const char *train_id,
 
     railsys_error_clear(error);
     if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
     group = group_find(state->groups, state->group_count, train_id);

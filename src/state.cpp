@@ -13,7 +13,7 @@
 #define PATH_TEXT 512
 
 static const char kTrainDataPath[] = "data/trains.csv";
-static const char kLegacyTrainStatePath[] = "data/trains.state.csv";
+static const char kStationDataPath[] = "data/stations.csv";
 static const char kStateRoot[] = "data/state";
 static const char kTrainDateDir[] = "data/state/trains";
 static const char kSeatDateDir[] = "data/state/seats";
@@ -96,16 +96,17 @@ static int save_trains_path(const SeqList *list, const char *path,
         railsys_error_set(error, "cannot write state file: %s", path);
         return -1;
     }
-    if (fprintf(file, "id,from,to,depart,arrive,seats\n") < 0) {
+    if (fprintf(file, "id,from,to,depart,arrive,current_station\n") < 0) {
         fclose(file);
         railsys_error_set(error, "cannot write state file: %s", path);
         return -1;
     }
     for (i = 0; i < list->length; ++i) {
-        if (fprintf(file, "%s,%s,%s,%s,%s,%d\n",
+        if (fprintf(file, "%s,%s,%s,%s,%s,%s\n",
                     list->data[i].id, list->data[i].from,
                     list->data[i].to, list->data[i].depart,
-                    list->data[i].arrive, list->data[i].seats) < 0) {
+                    list->data[i].arrive,
+                    list->data[i].current_station) < 0) {
             fclose(file);
             railsys_error_set(error, "cannot write state file: %s", path);
             return -1;
@@ -118,15 +119,14 @@ static int save_trains_path(const SeqList *list, const char *path,
     return 0;
 }
 
-// 若目标日期文件不存在，则从旧状态或初始模板生成。
+// 若目标日期文件不存在，则创建只有表头的空车次文件。
 static int ensure_train_file(const RailsysState *state, const char *date,
                              RailsysError *error)
 {
     char path[PATH_TEXT];
-    const char *source = kTrainDataPath;
-    SeqList seed;
-    int count = 0;
+    SeqList empty;
 
+    (void)state;
     if (build_date_path(path, sizeof(path), kTrainDateDir, date) != 0) {
         railsys_error_set(error, "date file path is too long");
         return -1;
@@ -134,17 +134,22 @@ static int ensure_train_file(const RailsysState *state, const char *date,
     if (file_exists(path)) {
         return 0;
     }
-    if (strcmp(date, state->today) == 0 &&
-        file_exists(kLegacyTrainStatePath)) {
-        source = kLegacyTrainStatePath;
-    }
+    seqlist_init(&empty);
+    return save_trains_path(&empty, path, error);
+}
 
-    seqlist_init(&seed);
-    if (load_trains(source, seed.data, MAX_TRAINS, &count, error) != 0) {
+// 从 data/trains.csv 装载车次模板库。
+int train_catalog_load(RailsysState *state, RailsysError *error)
+{
+    int count = 0;
+
+    seqlist_init(&state->templates);
+    if (load_train_templates(kTrainDataPath, state->templates.data,
+                             MAX_TRAINS, &count, error) != 0) {
         return -1;
     }
-    seed.length = count;
-    return save_trains_path(&seed, path, error);
+    state->templates.length = count;
+    return 0;
 }
 
 // 若当天座席文件不存在，则迁移旧版无日期座席文件。
@@ -248,6 +253,10 @@ static int cleanup_old_dates(const char *today, RailsysError *error)
 void railsys_state_init(RailsysState *state)
 {
     seqlist_init(&state->trains);
+    seqlist_init(&state->templates);
+    state->stations.length = 0;
+    state->coach_types.length = 0;
+    state->formation_templates.length = 0;
     group_init_all(state->groups, &state->group_count);
     state->current_date[0] = '\0';
     state->today[0] = '\0';
@@ -290,7 +299,21 @@ int railsys_state_load_date(RailsysState *state, const char *date,
     }
     snprintf(state->current_date, sizeof(state->current_date), "%s", date);
     group_init_all(state->groups, &state->group_count);
-    if (group_load_state(state->groups, &state->group_count, error) != 0) {
+    if (load_stations(kStationDataPath, &state->stations, error) != 0) {
+        return -1;
+    }
+    if (coach_types_load(&state->coach_types, error) != 0) {
+        return -1;
+    }
+    if (formation_templates_load(&state->formation_templates,
+                                 &state->coach_types, error) != 0) {
+        return -1;
+    }
+    if (group_load_state(state->groups, &state->group_count,
+                         &state->coach_types, error) != 0) {
+        return -1;
+    }
+    if (train_catalog_load(state, error) != 0) {
         return -1;
     }
     if (train_state_load(state, error) != 0) {
@@ -318,7 +341,7 @@ int railsys_state_switch_date(RailsysState *state, const char *date,
     return seat_state_load(state->groups, state->group_count, date, error);
 }
 
-// 优先从日期状态文件装载，不存在时由模板生成。
+// 装载日期车次文件，不存在时创建只有表头的空文件。
 int train_state_load(RailsysState *state, RailsysError *error)
 {
     char path[PATH_TEXT];
@@ -360,6 +383,10 @@ void railsys_state_destroy(RailsysState *state)
     group_destroy_all(state->groups, state->group_count);
     state->group_count = 0;
     seqlist_init(&state->trains);
+    seqlist_init(&state->templates);
+    state->stations.length = 0;
+    state->coach_types.length = 0;
+    state->formation_templates.length = 0;
     state->current_date[0] = '\0';
     state->today[0] = '\0';
 }

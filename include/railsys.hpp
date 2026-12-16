@@ -7,7 +7,11 @@
 
 #define MAX_TRAINS 100
 #define MAX_GROUPS 50
-#define SEAT_TOTAL 60
+#define SEAT_TOTAL 100
+#define MAX_COACH_TYPES 12
+#define MAX_FORMATION_TEMPLATES 8
+#define MAX_TEMPLATE_COACHES 20
+#define MAX_STATIONS 100
 #define RAILSYS_VERSION "2.0"
 #define RAILSYS_ERROR_SIZE 192
 #define DATE_TEXT 11
@@ -19,7 +23,7 @@ typedef struct {
     char to[32];
     char depart[8];
     char arrive[8];
-    int seats;
+    char current_station[32];
 } Train;
 
 // 管理车次的定长顺序表。
@@ -27,6 +31,18 @@ typedef struct {
     Train data[MAX_TRAINS];
     int length;
 } SeqList;
+
+// 一个真实站点及其所属城市。
+typedef struct {
+    char city[32];
+    char station[32];
+} Station;
+
+// 站点总表。
+typedef struct {
+    Station data[MAX_STATIONS];
+    int length;
+} StationList;
 
 // 一节车厢内的一个座席槽位。
 typedef struct {
@@ -39,6 +55,8 @@ typedef struct {
 typedef struct {
     Seat slots[SEAT_TOTAL];
     int capacity;
+    int columns;
+    int rows;
     int free_head;
     int used_head;
 } SeatPool;
@@ -46,9 +64,45 @@ typedef struct {
 // 单链表中的一节车厢，拥有独立的座席池。
 typedef struct Coach {
     char id[16];
+    char type_id[24];
+    int columns;
+    int rows;
     SeatPool seats;
     struct Coach *next;
 } Coach;
+
+// 一种车厢类型的容量和座席布局。
+typedef struct {
+    char id[24];
+    char name[32];
+    int columns;
+    int rows;
+    int min_per_row;
+    int max_per_row;
+    int capacity;
+    int aisle_after;
+    int row_separator;
+    int is_sleeper;
+    int is_dining;
+} CoachType;
+
+typedef struct {
+    CoachType data[MAX_COACH_TYPES];
+    int length;
+} CoachTypeList;
+
+// 一套预定义的编组模板。
+typedef struct {
+    char id[24];
+    char name[32];
+    char type_ids[MAX_TEMPLATE_COACHES][24];
+    int coach_count;
+} FormationTemplate;
+
+typedef struct {
+    FormationTemplate data[MAX_FORMATION_TEMPLATES];
+    int length;
+} FormationTemplateList;
 
 // 一个车次的编组头，车厢由 head 开始通过 next 串联。
 typedef struct {
@@ -60,6 +114,10 @@ typedef struct {
 // 核心运行时状态，由 main 或测试初始化，前端只通过服务层修改。
 typedef struct {
     SeqList trains;
+    SeqList templates;
+    StationList stations;
+    CoachTypeList coach_types;
+    FormationTemplateList formation_templates;
     Group groups[MAX_GROUPS];
     int group_count;
     char current_date[DATE_TEXT];
@@ -131,7 +189,33 @@ int date_can_edit(const char *date, const char *today);
 int load_trains(const char *path, Train *out, int max, int *count,
                 RailsysError *error);
 
-// 优先从运行时状态、否则从初始 CSV 装载车次。
+// 装载只有编号和当前站的车次模板。
+int load_train_templates(const char *path, Train *out, int max,
+                         int *count, RailsysError *error);
+
+// 从 CSV 文件装载站点总表，成功返回 0。
+int load_stations(const char *path, StationList *out, RailsysError *error);
+
+// 按站点名称查找，找不到返回 nullptr。
+const Station *station_find(const StationList *stations,
+                            const char *station_name);
+
+// 从 data/coach_types.csv 装载车厢类型。
+int coach_types_load(CoachTypeList *types, RailsysError *error);
+
+// 按类型编号查找，找不到返回 nullptr。
+const CoachType *coach_type_find(const CoachTypeList *types,
+                                 const char *type_id);
+
+// 从 data/formation_templates.csv 装载模板编组。
+int formation_templates_load(FormationTemplateList *templates,
+                             const CoachTypeList *types,
+                             RailsysError *error);
+
+// 从 data/trains.csv 装载 50 条模板（编号 + 当前站）。
+int train_catalog_load(RailsysState *state, RailsysError *error);
+
+// 装载当前日期的车次文件，不存在时创建只有表头的空文件。
 int train_state_load(RailsysState *state, RailsysError *error);
 
 // 将车次顺序表保存到运行时状态文件。
@@ -158,13 +242,25 @@ Group *group_find(Group *groups, int n, const char *train_id);
 // 在指定编组内查找车厢，找不到返回 nullptr。
 Coach *group_find_coach(Group *group, const char *coach_id);
 
-// 新建车次编组并自动生成默认车厢 C1，成功返回 0。
-int group_create_train(Group *groups, int *n, const char *train_id,
-                       int seat_count);
+// 按编号生成车厢名："1号车"、"2号车"。
+void group_format_coach_id(int number, char *out, size_t size);
 
-// 向已有编组追加车厢，成功返回 0，失败返回 -1。
+// 计算编组下一个可用车厢编号（栈顶编号 + 1）。
+int group_next_coach_number(const Group *group);
+
+// 新建车次编组并生成 1号车，指定车厢类型。
+int group_create_train(Group *groups, int *n, const char *train_id,
+                       const char *type_id,
+                       const CoachTypeList *types);
+
+// 向已有编组追加指定类型的车厢。
 int group_add_coach(Group *groups, int *n, const char *train_id,
-                    const char *coach_id, int seat_count);
+                    const char *coach_id, const char *type_id,
+                    const CoachTypeList *types);
+
+// 弹出栈顶车厢（最后添加的一节）；删空时删除整个编组。
+int group_pop_coach(Group *groups, int *n, const char *train_id,
+                    char *popped_id, size_t popped_size);
 
 // 删除车厢；删掉最后一节时同时删除该编组，成功返回 0。
 int group_del_coach(Group *groups, int *n, const char *train_id,
@@ -188,7 +284,8 @@ int seat_state_purge_coach(const char *train_id, const char *coach_id,
                            RailsysError *error);
 
 // 从 data/state/groups/groups.csv 装载编组，文件不存在时按空表处理。
-int group_load_state(Group *groups, int *n, RailsysError *error);
+int group_load_state(Group *groups, int *n,
+                     const CoachTypeList *types, RailsysError *error);
 
 // 将全部编组重写到 data/state/groups/groups.csv。
 int group_save_state(Group *groups, int n, RailsysError *error);
@@ -201,11 +298,14 @@ int seat_state_load(Group *groups, int n, const char *date,
 int seat_state_save(const Group *groups, int n, const char *date,
                     RailsysError *error);
 
-// 初始化座席池，默认把所有 60 个座席串成空闲链表。
+// 初始化座席池，默认把所有 80 个座席串成空闲链表。
 void seat_init(SeatPool *pool);
 
-// 按指定容量初始化座席池，容量范围为 1..SEAT_TOTAL。
+// 按指定容量初始化座席池；统一布局为 12 排 × 5 列。
 void seat_init_count(SeatPool *pool, int capacity);
+
+// 按列数、排数和容量初始化独立座席布局。
+void seat_init_layout(SeatPool *pool, int columns, int rows, int capacity);
 
 // 将指定座席从空闲链表摘除并挂到已占用链表，成功返回 0。
 int seat_mark_used(SeatPool *pool, const char *id);
@@ -236,13 +336,25 @@ int service_train_update(RailsysState *state, const char *id,
 int service_train_del(RailsysState *state, const char *id,
                       RailsysError *error);
 
-// 新建编组（自动 C1）并保存编组/座席状态，成功返回 0。
+// 新建编组（自动 C1）并保存状态，指定车厢类型。
 int service_group_create(RailsysState *state, const char *train_id,
-                         int seat_count, RailsysError *error);
+                         const char *type_id, RailsysError *error);
 
-// 向已有编组追加车厢并保存状态，成功返回 0。
+// 向已有编组追加指定类型车厢并保存状态。
 int service_group_add_coach(RailsysState *state, const char *train_id,
-                            const char *coach_id, int seat_count,
+                            const char *coach_id, const char *type_id,
+                            RailsysError *error);
+
+// 修改已有车厢类型；换型后清空该车厢所有日期的座席。
+int service_group_update_coach_type(RailsysState *state,
+                                    const char *train_id,
+                                    const char *coach_id,
+                                    const char *type_id,
+                                    RailsysError *error);
+
+// 弹出栈顶车厢并保存状态，成功返回 0。
+int service_group_pop_coach(RailsysState *state, const char *train_id,
+                            char *popped_id, size_t popped_size,
                             RailsysError *error);
 
 // 删除车厢并保存状态，成功返回 0。
@@ -253,6 +365,11 @@ int service_group_del_coach(RailsysState *state, const char *train_id,
 int service_seat_alloc(RailsysState *state, const char *train_id,
                        const char *coach_id, int count, char ids[][8],
                        int max_ids, int *allocated, RailsysError *error);
+
+// 分配指定车厢中的指定座席，成功返回 0。
+int service_seat_alloc_selected(RailsysState *state, const char *train_id,
+                                const char *coach_id, const char *seat_id,
+                                RailsysError *error);
 
 // 释放指定车厢中的座席并保存状态，成功返回 0。
 int service_seat_free(RailsysState *state, const char *train_id,
@@ -276,6 +393,9 @@ int cmd_group_list(RailsysState *state, int argc, char **argv);
 
 // 处理 group add 子命令。
 int cmd_group_add(RailsysState *state, int argc, char **argv);
+
+// 修改已有车厢类型。
+int cmd_group_update(RailsysState *state, int argc, char **argv);
 
 // 处理 group del 子命令。
 int cmd_group_del(RailsysState *state, int argc, char **argv);

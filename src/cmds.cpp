@@ -23,9 +23,9 @@ static int copy_field(char *dest, size_t size, const char *src)
 // 按统一格式打印车次和当前日期的座位统计。
 static void print_train(const Train *train, const TrainSeatStats *stats)
 {
-    printf("%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\n",
+    printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\n",
            train->id, train->from, train->to,
-           train->depart, train->arrive,
+           train->depart, train->arrive, train->current_station,
            stats->total, stats->occupied, stats->free);
 }
 
@@ -113,20 +113,17 @@ int cmd_train_add(RailsysState *state, int argc, char **argv)
     const char *to = nullptr;
     const char *depart = nullptr;
     const char *arrive = nullptr;
-    const char *seats_text = nullptr;
+    const char *current_station = nullptr;
     Train train;
     RailsysError error;
-    char *end = nullptr;
-    long seats;
     int i;
 
-    if (argc % 2 != 0) {
+    if (argc != 10 && argc != 12) {
         fprintf(stderr, "error: usage: railsys train add --id <id> "
                         "--from <from> --to <to> --depart <HH:MM> "
-                        "--arrive <HH:MM> --seats <n>\n");
+                        "--arrive <HH:MM> [--current-station <station>]\n");
         return 2;
     }
-
     for (i = 0; i < argc; i += 2) {
         if (strcmp(argv[i], "--id") == 0) {
             id = argv[i + 1];
@@ -138,39 +135,33 @@ int cmd_train_add(RailsysState *state, int argc, char **argv)
             depart = argv[i + 1];
         } else if (strcmp(argv[i], "--arrive") == 0) {
             arrive = argv[i + 1];
-        } else if (strcmp(argv[i], "--seats") == 0) {
-            seats_text = argv[i + 1];
+        } else if (strcmp(argv[i], "--current-station") == 0) {
+            current_station = argv[i + 1];
         } else {
             fprintf(stderr, "error: unknown option: %s\n", argv[i]);
             return 2;
         }
     }
-
     if (id == nullptr || from == nullptr || to == nullptr ||
-        depart == nullptr || arrive == nullptr || seats_text == nullptr) {
+        depart == nullptr || arrive == nullptr) {
         fprintf(stderr, "error: usage: railsys train add --id <id> "
                         "--from <from> --to <to> --depart <HH:MM> "
-                        "--arrive <HH:MM> --seats <n>\n");
+                        "--arrive <HH:MM> [--current-station <station>]\n");
         return 2;
     }
-
-    seats = strtol(seats_text, &end, 10);
-    if (end == seats_text || *end != '\0' ||
-        seats <= 0 || seats > INT_MAX) {
-        fprintf(stderr, "error: invalid value for --seats: %s\n", seats_text);
-        return 2;
+    if (current_station == nullptr) {
+        current_station = from;
     }
-
     if (copy_field(train.id, sizeof(train.id), id) != 0 ||
         copy_field(train.from, sizeof(train.from), from) != 0 ||
         copy_field(train.to, sizeof(train.to), to) != 0 ||
         copy_field(train.depart, sizeof(train.depart), depart) != 0 ||
-        copy_field(train.arrive, sizeof(train.arrive), arrive) != 0) {
+        copy_field(train.arrive, sizeof(train.arrive), arrive) != 0 ||
+        copy_field(train.current_station,
+                   sizeof(train.current_station), current_station) != 0) {
         fprintf(stderr, "error: train field is too long\n");
         return 2;
     }
-    train.seats = (int)seats;
-
     if (service_train_add(state, &train, &error) != 0) {
         return report_service_error(&error);
     }
@@ -185,12 +176,10 @@ int cmd_train_update(RailsysState *state, int argc, char **argv)
     const char *to = nullptr;
     const char *depart = nullptr;
     const char *arrive = nullptr;
-    const char *seats_text = nullptr;
+    const char *current_station = nullptr;
     Train updated;
     Train *target;
     RailsysError error;
-    char *end = nullptr;
-    long seats = 0;
     int has_field = 0;
     int i;
 
@@ -198,10 +187,9 @@ int cmd_train_update(RailsysState *state, int argc, char **argv)
         fprintf(stderr, "error: usage: railsys train update --id <id> "
                         "[--from <from>] [--to <to>] "
                         "[--depart <HH:MM>] [--arrive <HH:MM>] "
-                        "[--seats <n>]\n");
+                        "[--current-station <station>]\n");
         return 2;
     }
-
     for (i = 0; i < argc; i += 2) {
         if (strcmp(argv[i], "--id") == 0) {
             id = argv[i + 1];
@@ -213,21 +201,20 @@ int cmd_train_update(RailsysState *state, int argc, char **argv)
             depart = argv[i + 1];
         } else if (strcmp(argv[i], "--arrive") == 0) {
             arrive = argv[i + 1];
-        } else if (strcmp(argv[i], "--seats") == 0) {
-            seats_text = argv[i + 1];
+        } else if (strcmp(argv[i], "--current-station") == 0) {
+            current_station = argv[i + 1];
         } else {
             fprintf(stderr, "error: unknown option: %s\n", argv[i]);
             return 2;
         }
     }
-
     if (id == nullptr ||
         (from == nullptr && to == nullptr && depart == nullptr &&
-         arrive == nullptr && seats_text == nullptr)) {
+         arrive == nullptr && current_station == nullptr)) {
         fprintf(stderr, "error: usage: railsys train update --id <id> "
                         "[--from <from>] [--to <to>] "
                         "[--depart <HH:MM>] [--arrive <HH:MM>] "
-                        "[--seats <n>]\n");
+                        "[--current-station <station>]\n");
         return 2;
     }
 
@@ -242,6 +229,13 @@ int cmd_train_update(RailsysState *state, int argc, char **argv)
         if (copy_field(updated.from, sizeof(updated.from), from) != 0) {
             fprintf(stderr, "error: train field is too long\n");
             return 2;
+        }
+        if (current_station == nullptr) {
+            if (copy_field(updated.current_station,
+                           sizeof(updated.current_station), from) != 0) {
+                fprintf(stderr, "error: train field is too long\n");
+                return 2;
+            }
         }
         has_field = 1;
     }
@@ -268,21 +262,18 @@ int cmd_train_update(RailsysState *state, int argc, char **argv)
         }
         has_field = 1;
     }
-    if (seats_text != nullptr) {
-        seats = strtol(seats_text, &end, 10);
-        if (end == seats_text || *end != '\0' ||
-            seats <= 0 || seats > INT_MAX) {
-            fprintf(stderr, "error: invalid value for --seats: %s\n",
-                    seats_text);
+    if (current_station != nullptr) {
+        if (copy_field(updated.current_station,
+                       sizeof(updated.current_station),
+                       current_station) != 0) {
+            fprintf(stderr, "error: train field is too long\n");
             return 2;
         }
-        updated.seats = (int)seats;
         has_field = 1;
     }
     if (!has_field) {
         return 2;
     }
-
     if (service_train_update(state, id, &updated, &error) != 0) {
         return report_service_error(&error);
     }
@@ -329,43 +320,31 @@ int cmd_group_add(RailsysState *state, int argc, char **argv)
 {
     const char *train_id = nullptr;
     const char *coach_id = nullptr;
-    const char *seats_text = nullptr;
+    const char *type_id = "second_seat";
     RailsysError error;
-    char *end = nullptr;
-    long seats_value;
     Group *group;
     int i;
 
-    if (argc % 2 != 0) {
+    if (argc != 2 && argc != 4 && argc != 6) {
         fprintf(stderr, "error: usage: railsys group add --train <id> "
-                        "[--coach <id>] --seats <1-60>\n");
+                        "[--coach <id>] [--type <type_id>]\n");
         return 2;
     }
-
     for (i = 0; i < argc; i += 2) {
         if (strcmp(argv[i], "--train") == 0) {
             train_id = argv[i + 1];
         } else if (strcmp(argv[i], "--coach") == 0) {
             coach_id = argv[i + 1];
-        } else if (strcmp(argv[i], "--seats") == 0) {
-            seats_text = argv[i + 1];
+        } else if (strcmp(argv[i], "--type") == 0) {
+            type_id = argv[i + 1];
         } else {
             fprintf(stderr, "error: unknown option: %s\n", argv[i]);
             return 2;
         }
     }
-
-    if (train_id == nullptr || seats_text == nullptr) {
+    if (train_id == nullptr) {
         fprintf(stderr, "error: usage: railsys group add --train <id> "
-                        "[--coach <id>] --seats <1-60>\n");
-        return 2;
-    }
-
-    seats_value = strtol(seats_text, &end, 10);
-    if (end == seats_text || *end != '\0' ||
-        seats_value < 1 || seats_value > SEAT_TOTAL) {
-        fprintf(stderr, "error: invalid value for --seats: %s\n",
-                seats_text);
+                        "[--coach <id>] [--type <type_id>]\n");
         return 2;
     }
 
@@ -375,20 +354,60 @@ int cmd_group_add(RailsysState *state, int argc, char **argv)
             fprintf(stderr, "error: new group must start with C1\n");
             return 2;
         }
-        if (service_group_create(state, train_id, (int)seats_value,
-                                 &error) != 0) {
+        if (service_group_create(state, train_id, type_id, &error) != 0) {
             return report_service_error(&error);
         }
     } else {
+        char auto_id[16];
+
         if (coach_id == nullptr) {
-            fprintf(stderr,
-                    "error: group already exists; --coach required\n");
-            return 2;
+            group_format_coach_id(group_next_coach_number(group),
+                                  auto_id, sizeof(auto_id));
+            coach_id = auto_id;
         }
         if (service_group_add_coach(state, train_id, coach_id,
-                                    (int)seats_value, &error) != 0) {
+                                    type_id, &error) != 0) {
             return report_service_error(&error);
         }
+    }
+    return 0;
+}
+
+// 处理 group update 子命令，修改已有车厢类型。
+int cmd_group_update(RailsysState *state, int argc, char **argv)
+{
+    const char *train_id = nullptr;
+    const char *coach_id = nullptr;
+    const char *type_id = nullptr;
+    RailsysError error;
+    int i;
+
+    if (argc != 6) {
+        fprintf(stderr, "error: usage: railsys group update --train <id> "
+                        "--coach <id> --type <type_id>\n");
+        return 2;
+    }
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--coach") == 0) {
+            coach_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--type") == 0) {
+            type_id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (train_id == nullptr || coach_id == nullptr ||
+        type_id == nullptr) {
+        fprintf(stderr, "error: usage: railsys group update --train <id> "
+                        "--coach <id> --type <type_id>\n");
+        return 2;
+    }
+    if (service_group_update_coach_type(state, train_id, coach_id,
+                                        type_id, &error) != 0) {
+        return report_service_error(&error);
     }
     return 0;
 }
