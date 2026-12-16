@@ -11,3 +11,4 @@ data/state/groups/groups.csv
 data/state/seats/seats.csv
 data/state/trains/*.csv
 data/state/seats/*.csv
+data/state/passengers/*.csv

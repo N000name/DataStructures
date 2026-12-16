@@ -257,6 +257,7 @@ void railsys_state_init(RailsysState *state)
     state->stations.length = 0;
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
+    state->passengers.length = 0;
     group_init_all(state->groups, &state->group_count);
     state->current_date[0] = '\0';
     state->today[0] = '\0';
@@ -321,7 +322,11 @@ int railsys_state_load_date(RailsysState *state, const char *date,
     }
     migrate_legacy_seat_file(state, date);
     group_reset_seats(state->groups, state->group_count);
-    return seat_state_load(state->groups, state->group_count, date, error);
+    if (seat_state_load(state->groups, state->group_count, date,
+                        error) != 0) {
+        return -1;
+    }
+    return passenger_state_load(&state->passengers, date, error);
 }
 
 // 在已装载编组的基础上切换到另一个日期，成功返回 0。
@@ -387,6 +392,7 @@ void railsys_state_destroy(RailsysState *state)
     state->stations.length = 0;
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
+    state->passengers.length = 0;
     state->current_date[0] = '\0';
     state->today[0] = '\0';
 }

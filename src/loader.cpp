@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
+#include <sys/stat.h>
 #include <cstring>
 
 #define LINE_SIZE 1024
@@ -432,5 +433,116 @@ int formation_templates_load(FormationTemplateList *templates,
         ++templates->length;
     }
     fclose(file);
+    return 0;
+}
+
+// 装载指定日期的乘客名单；文件不存在时为空。
+int passenger_state_load(PassengerList *passengers, const char *date,
+                         RailsysError *error)
+{
+    char path[160];
+    FILE *file;
+    char line[320];
+    int line_no = 0;
+
+    passengers->length = 0;
+    snprintf(path, sizeof(path), "data/state/passengers/%s.csv", date);
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open passenger file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad passenger header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *fields[6];
+        int count = 0;
+        char *cursor = line;
+        size_t len;
+
+        ++line_no;
+        len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' ||
+                           line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        fields[count++] = cursor;
+        while (*cursor != '\0' && count < 6) {
+            if (*cursor == ',') {
+                *cursor = '\0';
+                fields[count++] = cursor + 1;
+            }
+            ++cursor;
+        }
+        if (count != 6 || passengers->length >= MAX_PASSENGERS) {
+            fclose(file);
+            railsys_error_set(error, "bad passenger at %s line %d",
+                              path, line_no + 1);
+            return -1;
+        }
+        memset(&passengers->data[passengers->length], 0,
+               sizeof(passengers->data[0]));
+        copy_field(passengers->data[passengers->length].train_id, 16,
+                   fields[0]);
+        copy_field(passengers->data[passengers->length].coach_id, 16,
+                   fields[1]);
+        copy_field(passengers->data[passengers->length].seat_id, 8,
+                   fields[2]);
+        copy_field(passengers->data[passengers->length].name, 32,
+                   fields[3]);
+        copy_field(passengers->data[passengers->length].id_number, 24,
+                   fields[4]);
+        copy_field(passengers->data[passengers->length].contact, 64,
+                   fields[5]);
+        ++passengers->length;
+    }
+    fclose(file);
+    return 0;
+}
+
+// 将乘客名单写回指定日期文件。
+int passenger_state_save(const PassengerList *passengers,
+                         const char *date, RailsysError *error)
+{
+    char path[160];
+    char dir[] = "data/state/passengers";
+    FILE *file;
+    int i;
+
+    (void)mkdir(dir, 0755);
+    snprintf(path, sizeof(path), "%s/%s.csv", dir, date);
+    file = fopen(path, "w");
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot write passenger file: %s", path);
+        return -1;
+    }
+    if (fprintf(file,
+                "train_id,coach_id,seat_id,name,id_number,contact\n") < 0) {
+        fclose(file);
+        railsys_error_set(error, "cannot write passenger file: %s", path);
+        return -1;
+    }
+    for (i = 0; i < passengers->length; ++i) {
+        const Passenger *p = &passengers->data[i];
+
+        if (fprintf(file, "%s,%s,%s,%s,%s,%s\n", p->train_id,
+                    p->coach_id, p->seat_id, p->name, p->id_number,
+                    p->contact) < 0) {
+            fclose(file);
+            railsys_error_set(error,
+                              "cannot write passenger file: %s", path);
+            return -1;
+        }
+    }
+    if (fclose(file) != 0) {
+        railsys_error_set(error, "cannot write passenger file: %s", path);
+        return -1;
+    }
     return 0;
 }

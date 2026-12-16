@@ -10,6 +10,7 @@
 #define SEAT_TOTAL 100
 #define MAX_COACH_TYPES 12
 #define MAX_FORMATION_TEMPLATES 8
+#define MAX_PASSENGERS 512
 #define MAX_TEMPLATE_COACHES 20
 #define MAX_STATIONS 100
 #define RAILSYS_VERSION "2.0"
@@ -91,6 +92,21 @@ typedef struct {
     int length;
 } CoachTypeList;
 
+// 一名乘客及其占用的座席。
+typedef struct {
+    char train_id[16];
+    char coach_id[16];
+    char seat_id[8];
+    char name[32];
+    char id_number[24];
+    char contact[64];
+} Passenger;
+
+typedef struct {
+    Passenger data[MAX_PASSENGERS];
+    int length;
+} PassengerList;
+
 // 一套预定义的编组模板。
 typedef struct {
     char id[24];
@@ -118,6 +134,7 @@ typedef struct {
     StationList stations;
     CoachTypeList coach_types;
     FormationTemplateList formation_templates;
+    PassengerList passengers;
     Group groups[MAX_GROUPS];
     int group_count;
     char current_date[DATE_TEXT];
@@ -206,6 +223,14 @@ int coach_types_load(CoachTypeList *types, RailsysError *error);
 // 按类型编号查找，找不到返回 nullptr。
 const CoachType *coach_type_find(const CoachTypeList *types,
                                  const char *type_id);
+
+// 装载指定日期的乘客名单；文件不存在时为空。
+int passenger_state_load(PassengerList *passengers, const char *date,
+                         RailsysError *error);
+
+// 将乘客名单写回指定日期文件。
+int passenger_state_save(const PassengerList *passengers,
+                         const char *date, RailsysError *error);
 
 // 从 data/formation_templates.csv 装载模板编组。
 int formation_templates_load(FormationTemplateList *templates,
@@ -357,6 +382,12 @@ int service_group_pop_coach(RailsysState *state, const char *train_id,
                             char *popped_id, size_t popped_size,
                             RailsysError *error);
 
+// 为当前编组追加一名测试乘客并保存。
+int service_passenger_add_test(RailsysState *state,
+                               const char *train_id,
+                               const char *coach_id,
+                               RailsysError *error);
+
 // 删除车厢并保存状态，成功返回 0。
 int service_group_del_coach(RailsysState *state, const char *train_id,
                             const char *coach_id, RailsysError *error);
@@ -370,6 +401,11 @@ int service_seat_alloc(RailsysState *state, const char *train_id,
 int service_seat_alloc_selected(RailsysState *state, const char *train_id,
                                 const char *coach_id, const char *seat_id,
                                 RailsysError *error);
+
+// 清空指定车厢在当前日期的全部座席占用。
+int service_seat_clear_coach(RailsysState *state, const char *train_id,
+                             const char *coach_id, int *cleared,
+                             RailsysError *error);
 
 // 释放指定车厢中的座席并保存状态，成功返回 0。
 int service_seat_free(RailsysState *state, const char *train_id,

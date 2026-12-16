@@ -54,12 +54,13 @@ static void print_usage(void)
     printf("  [ / ]\t\t前一天/后一天\n");
     printf("  Y / H\t\t输入日期/回到今天\n");
     printf("\nTUI 页面:\n");
-    printf("  Tab\t\t切换到下一页\n");
+    printf("  Tab\t\t在 车次/列车/编组 之间切换\n");
     printf("  q\t\t返回上一页（与 Tab 相反）\n");
     printf("  车次页\t选择、修改、删除；F 分项筛选（空项跳过）\n");
-    printf("  创建页\tEnter 方向键选终点与时间；起点=当前站\n");
-    printf("  站点页\t查看 83 个浙江站点及其城市\n");
-    printf("  编组页\tA 选车建组（模板/自定义）；Enter 座席；q 返回；Esc 退出\n");
+    printf("  列车页\tEnter 方向键选终点与时间；起点=当前站\n");
+    printf("  P\t\t打开/关闭站点页（不作为顶层页签）\n");
+    printf("  乘客页\t↑↓ 查看；A 添加空记录；q 返回座席\n");
+    printf("  编组页\tEnter 座席；座席页 Enter 乘客；q 返回\n");
 
     printf("\n车次站点规则:\n");
     printf("  起点和终点必须在 data/stations.csv 中\n");
@@ -75,7 +76,7 @@ static void print_usage(void)
     printf("  A\t\t分配当前选中的空闲座席\n");
     printf("  M\t\t从空闲链表按顺序批量分配\n");
     printf("  F\t\t释放当前选中的已占用座席\n");
-    printf("  q\t\t返回编组页；Esc 退出 TUI\n");
+    printf("  q\t\t返回上一级页面；Esc 仅用于退出 TUI\n");
 }
 
 // 按 noun/action 查找并执行子命令；未找到时返回用法错误。
