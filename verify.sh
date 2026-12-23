@@ -32,7 +32,9 @@ stations=$(tail -n +2 data/stations.csv | wc -l)
 daily=$(tail -n +2 data/daily_plan.csv | wc -l)
 [ "$daily" = "220" ] && ok "每日计划车次 220 趟" || bad "每日计划 $daily，期望 220"
 templates=$(tail -n +2 data/trains.csv | wc -l)
-[ "$templates" -ge "220" ] && ok "列车模板 $templates 条（含自定义列车）" || bad "列车模板 $templates，至少 220"
+[ "$templates" -ge "330" ] && ok "列车模板 $templates 条（每日计划 220 的 1.5 倍）" || bad "列车模板 $templates，至少 330"
+invalid_station=$(awk -F, 'NR==FNR{if(FNR>1)known[$2]=1;next} FNR>1 && !($2 in known){c++} END{print c+0}' data/stations.csv data/trains.csv)
+[ "$invalid_station" = "0" ] && ok "列车当前停靠站全部有效" || bad "存在 $invalid_station 条非法停靠站"
 lines=$(cut -d, -f1 data/rail_lines.csv | tail -n +2 | sort -u | wc -l)
 [ "$lines" = "37" ] && ok "全国线路 37 条" || bad "线路数 $lines，期望 37"
 routes=$(tail -n +2 data/routes.csv | wc -l)
@@ -144,6 +146,31 @@ bk=$(tail -n +2 "data/state/bookings/$today.csv" | wc -l)
 ./railsys train seed >/dev/null 2>&1
 n=$(./railsys train list 2>/dev/null | wc -l)
 [ "$n" = "220" ] && ok "train seed 补齐缺失车次" || bad "补齐后 $n 趟"
+
+echo "== 5b. 用现有列车修改每日行程 =="
+out=$(./railsys train reassign --id G1001 --train G9501 --depart 06:05 2>/dev/null)
+echo "$out" | grep -q '^G9501	北京南	上海虹桥	06:05	10:16$' && ok "更换执行列车与出发时间（G1001 → G9501）" || bad "更换执行列车失败：$out"
+n=$(./railsys train list 2>/dev/null | wc -l)
+[ "$n" = "220" ] && ok "修改行程后当天车次仍为 220 趟" || bad "修改后车次 $n"
+stops=$(./railsys train route --id G9501 2>/dev/null | wc -l)
+[ "$stops" = "19" ] && ok "更换列车后路线经停保持不变（19 站）" || bad "路线经停数 $stops"
+if ./railsys train reassign --id G9501 --train G6001 --depart 06:00 >/dev/null 2>&1; then
+  bad "当前站不在出发站的列车未被拒绝"
+else
+  ok "不在出发站的列车被拒绝（当前站校验）"
+fi
+out=$(./railsys train reassign --id G9501 --train G1001 --route R901 --depart 08:00 2>/dev/null)
+echo "$out" | grep -q '^G1001	北京南	杭州东	08:00' && ok "更换路线为自定义路线 R901（京杭线）" || bad "更换路线失败：$out"
+r=$(./railsys train route --id G1001 2>/dev/null | wc -l)
+[ "$r" = "18" ] && ok "新路线经停 18 站" || bad "新路线经停 $r"
+if ./railsys train reassign --id G1001 --train G1001 --route R902 >/dev/null 2>&1; then
+  bad "出发站不一致的路线未被拒绝"
+else
+  ok "路线出发站与行程不一致被拒绝"
+fi
+./railsys train reassign --id G1001 --train G1001 --route R001 --depart 06:00 >/dev/null 2>&1
+./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1001" && $2=="北京南" && $3=="上海虹桥" && $4=="06:00" {found=1} END{exit found?0:1}' \
+  && ok "行程恢复为原始 G1001 北京南→上海虹桥 06:00" || bad "恢复原始行程失败"
 
 echo "== 6. 日期隔离与只读 =="
 m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)

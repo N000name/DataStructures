@@ -10,8 +10,10 @@ static const Cmd kCommands[] = {
     {"train", "add", cmd_train_add, "新增车次"},
     {"train", "update", cmd_train_update, "修改车次信息"},
     {"train", "del", cmd_train_del, "删除车次及其座席、乘客记录"},
-    {"train", "seed", cmd_train_seed, "一键开行当日全部模板列车"},
+    {"train", "seed", cmd_train_seed, "按每日计划路线调度可用列车开行"},
     {"train", "route", cmd_train_route, "查看车次经停路线"},
+    {"train", "reassign", cmd_train_reassign,
+     "用现有列车修改每日行程（可换车/路线/时间）"},
     {"group", "list", cmd_group_list, "列出全部车组"},
     {"group", "add", cmd_group_add, "新增车组"},
     {"group", "update", cmd_group_update, "修改车厢类型"},
@@ -64,7 +66,7 @@ static void print_usage(void)
     printf("  Tab\t\t在 车次/列车/编组 之间切换\n");
     printf("  q\t\t返回上一页（与 Tab 相反）\n");
     printf("  车次页\t选择、修改、删除；F 分项筛选（空项跳过）\n");
-    printf("  列车页\tEnter 按每日计划创建；A 一键开行全部车次\n");
+    printf("  列车页\tEnter 按每日计划创建；A 按每日计划路线调度开行\n");
     printf("  P\t\t打开/关闭站点页（不作为顶层页签）\n");
     printf("  乘客页\t↑↓ 查看；A 添加空记录；q 返回座席\n");
     printf("  编组页\tEnter 座席；F 筛选车次；X 清空座席\n");

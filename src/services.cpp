@@ -6,6 +6,11 @@
 #include <ctime>
 #include <cstring>
 
+// 为指定车次按首字母套用模板编组（若不存在则创建）。
+static int ensure_group_for_train(RailsysState *state,
+                                  const char *train_id,
+                                  RailsysError *error);
+
 // 判断当前日期是否允许修改，不允许时写入错误文本。
 static int require_editable(const RailsysState *state, RailsysError *error)
 {
@@ -387,12 +392,194 @@ int service_train_del(RailsysState *state, const char *id,
 }
 
 // 一键从全部模板开行当天车次。
-int service_create_all_trains(RailsysState *state, int *created,
-                              int *skipped, RailsysError *error)
+// 判断现有车次是否与某条每日计划路线的经停序列一致。
+static int train_matches_daily_route(const Train *train,
+                                     const DailyPlanService *plan)
+{
+    int k;
+
+    if (plan->stop_count <= 0) {
+        return strcmp(train->from, plan->from) == 0 &&
+               strcmp(train->to, plan->to) == 0;
+    }
+    if (train->stop_count != plan->stop_count) {
+        return 0;
+    }
+    for (k = 0; k < plan->stop_count; ++k) {
+        if (strcmp(train->stop_station[k], plan->stops[k]) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// 列车模板是否位于指定出发站且今日尚未被占用。
+static int template_available_for_route(const RailsysState *state,
+                                        const char *template_id,
+                                        const char *from)
+{
+    const Train *tpl =
+        seqlist_find_by_id((SeqList *)&state->templates, template_id);
+
+    if (tpl == nullptr) {
+        return 0;
+    }
+    if (strcmp(tpl->current_station, from) != 0) {
+        return 0;
+    }
+    if (seqlist_find_by_id((SeqList *)&state->trains, template_id) !=
+        nullptr) {
+        return 0;
+    }
+    return 1;
+}
+
+// 为一条每日计划路线选择可用列车：
+// 1) 优先路线默认编号的列车模板；
+// 2) 其次同字头（同编组类型）且当前站等于出发站的列车；
+// 3) 最后任意当前站等于出发站且未占用的列车。
+static int choose_template_for_route(const RailsysState *state,
+                                     const DailyPlanService *plan,
+                                     char out_id[16])
+{
+    int i;
+
+    if (template_available_for_route(state, plan->id, plan->from)) {
+        snprintf(out_id, 16, "%s", plan->id);
+        return 1;
+    }
+    for (i = 0; i < state->templates.length; ++i) {
+        const Train *tpl = &state->templates.data[i];
+
+        if (tpl->id[0] != plan->id[0]) {
+            continue;
+        }
+        if (template_available_for_route(state, tpl->id, plan->from)) {
+            snprintf(out_id, 16, "%s", tpl->id);
+            return 1;
+        }
+    }
+    for (i = 0; i < state->templates.length; ++i) {
+        const Train *tpl = &state->templates.data[i];
+
+        if (template_available_for_route(state, tpl->id, plan->from)) {
+            snprintf(out_id, 16, "%s", tpl->id);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 用指定列车与每日计划路线创建当天车次（自动建编组）。
+static int create_train_on_plan_with_template(
+    RailsysState *state, const DailyPlanService *plan,
+    const char *train_id, RailsysError *error)
+{
+    Train actual;
+    const char *stops[MAX_ROUTE_STOPS];
+    int k;
+
+    memset(&actual, 0, sizeof(actual));
+    snprintf(actual.id, sizeof(actual.id), "%s", train_id);
+    snprintf(actual.from, sizeof(actual.from), "%s", plan->from);
+    snprintf(actual.to, sizeof(actual.to), "%s", plan->to);
+    snprintf(actual.depart, sizeof(actual.depart), "%s", plan->depart);
+    snprintf(actual.current_station, sizeof(actual.current_station),
+             "%s", plan->from);
+    if (!rail_station_allowed_terminal(state, actual.from) ||
+        !rail_station_allowed_terminal(state, actual.to)) {
+        railsys_error_set(error,
+                          "daily plan endpoint not allowed: %s %s->%s",
+                          actual.id, actual.from, actual.to);
+        return -1;
+    }
+    if (plan->stop_count > 0) {
+        for (k = 0; k < plan->stop_count; ++k) {
+            stops[k] = plan->stops[k];
+        }
+        if (route_plan_explicit(state, &actual, stops,
+                                plan->stop_count, error) != 0) {
+            return -1;
+        }
+    } else if (route_plan_train(state, &actual, error) != 0) {
+        return -1;
+    }
+    if (seqlist_add(&state->trains, &actual) != 0) {
+        railsys_error_set(error, "train storage is full");
+        return -1;
+    }
+    if (ensure_group_for_train(state, train_id, error) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+// 按每日计划路线逐条调度可用列车，统计开行/跳过/缺车数量。
+static int dispatch_daily_routes(RailsysState *state, int *created,
+                                 int *skipped, int *missing,
+                                 RailsysError *error)
 {
     int made = 0;
     int skip = 0;
+    int miss = 0;
     int i;
+
+    if (created != nullptr) {
+        *created = 0;
+    }
+    if (skipped != nullptr) {
+        *skipped = 0;
+    }
+    if (missing != nullptr) {
+        *missing = 0;
+    }
+    for (i = 0; i < state->daily_plan.length; ++i) {
+        const DailyPlanService *plan = &state->daily_plan.data[i];
+        char chosen[16];
+        int covered = 0;
+        int t;
+
+        for (t = 0; t < state->trains.length; ++t) {
+            if (train_matches_daily_route(&state->trains.data[t],
+                                          plan)) {
+                covered = 1;
+                break;
+            }
+        }
+        if (covered) {
+            ++skip;
+            continue;
+        }
+        if (!choose_template_for_route(state, plan, chosen)) {
+            ++miss;
+            continue;
+        }
+        if (create_train_on_plan_with_template(state, plan, chosen,
+                                               error) != 0) {
+            return -1;
+        }
+        ++made;
+    }
+    if (created != nullptr) {
+        *created = made;
+    }
+    if (skipped != nullptr) {
+        *skipped = skip;
+    }
+    if (missing != nullptr) {
+        *missing = miss;
+    }
+    return 0;
+}
+
+// 一键开行每日计划路线。
+int service_create_all_trains(RailsysState *state, int *created,
+                              int *skipped, int *missing,
+                              RailsysError *error)
+{
+    int made = 0;
+    int skip = 0;
+    int miss = 0;
 
     railsys_error_clear(error);
     if (created != nullptr) {
@@ -401,6 +588,9 @@ int service_create_all_trains(RailsysState *state, int *created,
     if (skipped != nullptr) {
         *skipped = 0;
     }
+    if (missing != nullptr) {
+        *missing = 0;
+    }
     if (require_editable(state, error) != 0) {
         return -1;
     }
@@ -408,46 +598,18 @@ int service_create_all_trains(RailsysState *state, int *created,
         railsys_error_set(error, "daily plan data missing");
         return -1;
     }
-    for (i = 0; i < state->daily_plan.length; ++i) {
-        const DailyPlanService *plan = &state->daily_plan.data[i];
-        Train actual;
-        const char *stops[MAX_ROUTE_STOPS];
-        int k;
-
-        if (seqlist_find_by_id(&state->trains, plan->id) != nullptr) {
-            ++skip;
-            continue;
-        }
-        memset(&actual, 0, sizeof(actual));
-        snprintf(actual.id, sizeof(actual.id), "%s", plan->id);
-        snprintf(actual.from, sizeof(actual.from), "%s", plan->from);
-        snprintf(actual.to, sizeof(actual.to), "%s", plan->to);
-        snprintf(actual.depart, sizeof(actual.depart), "%s",
-                 plan->depart);
-        snprintf(actual.current_station,
-                 sizeof(actual.current_station), "%s", plan->from);
-        if (plan->stop_count > 0) {
-            for (k = 0; k < plan->stop_count; ++k) {
-                stops[k] = plan->stops[k];
-            }
-            if (route_plan_explicit(state, &actual, stops,
-                                    plan->stop_count, error) != 0) {
-                return -1;
-            }
-        } else if (route_plan_train(state, &actual, error) != 0) {
-            return -1;
-        }
-        if (seqlist_add(&state->trains, &actual) != 0) {
-            railsys_error_set(error, "train storage is full");
-            return -1;
-        }
-        ++made;
+    if (state->rail_lines.length == 0) {
+        railsys_error_set(error, "rail line data missing");
+        return -1;
     }
-    if (service_ensure_daily_trains(state, error) != 0) {
+    if (dispatch_daily_routes(state, &made, &skip, &miss, error) != 0) {
         return -1;
     }
     if (train_state_save(state, error) != 0 ||
-        route_state_save(state, error) != 0) {
+        route_state_save(state, error) != 0 ||
+        group_save_state(state->groups, state->group_count, error) != 0 ||
+        seat_state_save(state->groups, state->group_count,
+                        state->current_date, error) != 0) {
         return -1;
     }
     if (created != nullptr) {
@@ -455,6 +617,9 @@ int service_create_all_trains(RailsysState *state, int *created,
     }
     if (skipped != nullptr) {
         *skipped = skip;
+    }
+    if (missing != nullptr) {
+        *missing = miss;
     }
     return 0;
 }
@@ -1390,21 +1555,6 @@ int service_seat_free(RailsysState *state, const char *train_id,
                            state->current_date, error);
 }
 
-// 按名称查找模板编组。
-static const FormationTemplate *find_formation_template(
-    const RailsysState *state, const char *id)
-{
-    int i;
-
-    for (i = 0; i < state->formation_templates.length; ++i) {
-        if (strcmp(state->formation_templates.data[i].id, id) == 0) {
-            return &state->formation_templates.data[i];
-        }
-    }
-    return nullptr;
-}
-
-
 // 为指定车次按首字母套用模板编组（若不存在则创建）。
 static int ensure_group_for_train(RailsysState *state,
                                   const char *train_id,
@@ -1466,7 +1616,9 @@ static int ensure_group_for_train(RailsysState *state,
 // 当日期尚无车次时，按每日计划自动开行并生成编组。
 int service_ensure_daily_trains(RailsysState *state, RailsysError *error)
 {
-    int i;
+    int created = 0;
+    int skipped = 0;
+    int missing = 0;
 
     if (state->daily_plan.length == 0) {
         return 0;
@@ -1477,102 +1629,21 @@ int service_ensure_daily_trains(RailsysState *state, RailsysError *error)
     if (state->rail_lines.length == 0) {
         return 0;
     }
-    for (i = 0; i < state->daily_plan.length; ++i) {
-        const DailyPlanService *plan = &state->daily_plan.data[i];
-        Train train;
-        const char *stops[MAX_ROUTE_STOPS];
-        int k;
-
-        memset(&train, 0, sizeof(train));
-        snprintf(train.id, sizeof(train.id), "%s", plan->id);
-        snprintf(train.from, sizeof(train.from), "%s", plan->from);
-        snprintf(train.to, sizeof(train.to), "%s", plan->to);
-        snprintf(train.depart, sizeof(train.depart), "%s",
-                 plan->depart);
-        snprintf(train.current_station,
-                 sizeof(train.current_station), "%s", plan->from);
-        if (!rail_station_allowed_terminal(state, train.from) ||
-            !rail_station_allowed_terminal(state, train.to)) {
-            railsys_error_set(error,
-                              "daily plan endpoint not allowed: %s %s->%s",
-                              train.id, train.from, train.to);
-            return -1;
-        }
-        if (plan->stop_count > 0) {
-            for (k = 0; k < plan->stop_count; ++k) {
-                stops[k] = plan->stops[k];
-            }
-            if (route_plan_explicit(state, &train, stops,
-                                    plan->stop_count, error) != 0) {
-                return -1;
-            }
-        } else if (route_plan_train(state, &train, error) != 0) {
-            return -1;
-        }
-        if (seqlist_add(&state->trains, &train) != 0) {
-            railsys_error_set(error, "train storage is full");
-            return -1;
-        }
+    if (state->templates.length == 0) {
+        return 0;
     }
-    /* 为每日计划车次创建模板编组（若尚不存在） */
-    for (i = 0; i < state->daily_plan.length; ++i) {
-        const DailyPlanService *plan = &state->daily_plan.data[i];
-        const char *tpl_id;
-        const FormationTemplate *tpl;
-        char first[16];
-        int c;
-
-        if (group_find(state->groups, state->group_count, plan->id) !=
-            nullptr) {
-            continue;
-        }
-        if (plan->id[0] == 'G') {
-            tpl_id = "dg8";
-        } else if (plan->id[0] == 'D') {
-            tpl_id = "dg16";
-        } else if (plan->id[0] == 'C') {
-            tpl_id = "c8";
-        } else {
-            tpl_id = "k18";
-        }
-        tpl = find_formation_template(state, tpl_id);
-        if (tpl == nullptr || tpl->coach_count == 0) {
-            railsys_error_set(error, "formation template missing: %s",
-                              tpl_id);
-            return -1;
-        }
-        if (group_create_train(state->groups, &state->group_count,
-                               plan->id, tpl->type_ids[0],
-                               &state->coach_types) != 0) {
-            railsys_error_set(error, "cannot create group: %s",
-                              plan->id);
-            return -1;
-        }
-        for (c = 1; c < tpl->coach_count; ++c) {
-            Group *g = group_find(state->groups, state->group_count,
-                                  plan->id);
-
-            group_format_coach_id(group_next_coach_number(g), first,
-                                  sizeof(first));
-            if (group_add_coach(state->groups, &state->group_count,
-                                plan->id, first, tpl->type_ids[c],
-                                &state->coach_types) != 0) {
-                railsys_error_set(error,
-                                  "cannot add coach to group: %s",
-                                  plan->id);
-                return -1;
-            }
-        }
+    if (dispatch_daily_routes(state, &created, &skipped, &missing,
+                              error) != 0) {
+        return -1;
     }
     if (train_state_save(state, error) != 0 ||
-        route_state_save(state, error) != 0) {
+        route_state_save(state, error) != 0 ||
+        group_save_state(state->groups, state->group_count, error) != 0 ||
+        seat_state_save(state->groups, state->group_count,
+                        state->current_date, error) != 0) {
         return -1;
     }
-    if (group_save_state(state->groups, state->group_count, error) != 0) {
-        return -1;
-    }
-    return seat_state_save(state->groups, state->group_count,
-                           state->current_date, error);
+    return 0;
 }
 
 
@@ -2517,5 +2588,245 @@ int service_find_transfer_plans(const RailsysState *state,
             *count = produced;
         }
     }
+    return 0;
+}
+
+
+// 清空某车次当天全部座席占用（不删除编组）。
+static void clear_train_seat_usage(RailsysState *state,
+                                   const char *train_id)
+{
+    Group *g = group_find(state->groups, state->group_count, train_id);
+    Coach *coach;
+
+    if (g == nullptr) {
+        return;
+    }
+    for (coach = g->head; coach != nullptr; coach = coach->next) {
+        int slot;
+
+        for (slot = 0; slot < coach->seats.capacity; ++slot) {
+            if (coach->seats.slots[slot].used != 0) {
+                (void)seat_free(&coach->seats,
+                                coach->seats.slots[slot].id);
+            }
+        }
+    }
+}
+
+// 判断路线库条目与当前车次经停序列是否一致。
+static int route_matches_train(const RouteDef *route,
+                               const char *to, int stop_count,
+                               const char stops[][32])
+{
+    int k;
+
+    if (strcmp(route->to, to) != 0) {
+        return 0;
+    }
+    if (route->stop_count != stop_count) {
+        return 0;
+    }
+    for (k = 0; k < stop_count; ++k) {
+        if (strcmp(route->stops[k], stops[k]) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// 修改某天某趟行程：更换执行列车、路线或出发时间。
+int service_train_trip_update(RailsysState *state, const char *old_id,
+                              const char *new_train_id,
+                              const char *route_id_or_empty,
+                              const char *depart, RailsysError *error)
+{
+    Train *old;
+    char old_from[32];
+    char old_to[32];
+    char old_depart[8];
+    char target_id[16];
+    char old_stops[MAX_ROUTE_STOPS][32];
+    int old_stop_count;
+    int id_changed;
+    int route_changed = 0;
+    int dep_min;
+    int pax = 0;
+    int bookings = 0;
+    int i;
+    int k;
+    const RouteDef *route = nullptr;
+    Train actual;
+    const char *stops[MAX_ROUTE_STOPS];
+
+    railsys_error_clear(error);
+    if (require_editable(state, error) != 0) {
+        return -1;
+    }
+    old = seqlist_find_by_id(&state->trains, old_id);
+    if (old == nullptr) {
+        railsys_error_set(error, "train not found: %s", old_id);
+        return -1;
+    }
+    if (new_train_id == nullptr || new_train_id[0] == '\0') {
+        railsys_error_set(error, "请选择执行该行程的现有列车");
+        return -1;
+    }
+    if (strlen(new_train_id) >= sizeof(target_id)) {
+        railsys_error_set(error, "列车编号过长");
+        return -1;
+    }
+    dep_min = parse_hhmm(depart);
+    if (depart == nullptr || strlen(depart) != 5 || dep_min < 0 ||
+        dep_min >= 24 * 60) {
+        railsys_error_set(error, "出发时间格式错误（HH:MM）");
+        return -1;
+    }
+    snprintf(target_id, sizeof(target_id), "%s", new_train_id);
+    id_changed = strcmp(target_id, old_id) != 0;
+    snprintf(old_from, sizeof(old_from), "%s", old->from);
+    snprintf(old_to, sizeof(old_to), "%s", old->to);
+    snprintf(old_depart, sizeof(old_depart), "%s", old->depart);
+    old_stop_count = old->stop_count;
+    for (k = 0; k < old_stop_count && k < MAX_ROUTE_STOPS; ++k) {
+        snprintf(old_stops[k], sizeof(old_stops[k]), "%s",
+                 old->stop_station[k]);
+    }
+    for (i = 0; i < state->passengers.length; ++i) {
+        if (strcmp(state->passengers.data[i].train_id, old_id) == 0) {
+            ++pax;
+        }
+    }
+    for (i = 0; i < state->bookings.length; ++i) {
+        if (strcmp(state->bookings.data[i].train_id, old_id) == 0) {
+            ++bookings;
+        }
+    }
+    if (route_id_or_empty != nullptr && route_id_or_empty[0] != '\0') {
+        for (i = 0; i < state->routes.length; ++i) {
+            if (strcmp(state->routes.data[i].id, route_id_or_empty) ==
+                0) {
+                route = &state->routes.data[i];
+                break;
+            }
+        }
+        if (route == nullptr) {
+            railsys_error_set(error, "路线不存在: %s",
+                              route_id_or_empty);
+            return -1;
+        }
+        if (strcmp(route->from, old_from) != 0) {
+            railsys_error_set(
+                error, "路线出发站（%s）与车次出发站（%s）不一致",
+                route->from, old_from);
+            return -1;
+        }
+        if (route->is_daily != 0 && route->stop_count <= 0) {
+            railsys_error_set(error, "路线数据不完整: %s", route->id);
+            return -1;
+        }
+        route_changed = !route_matches_train(route, old_to,
+                                             old_stop_count,
+                                             old_stops);
+    }
+    if ((id_changed || route_changed) && (pax > 0 || bookings > 0)) {
+        railsys_error_set(
+            error,
+            "该车次已有 %d 位乘客/%d 条售票记录，不能更换列车或路线，"
+            "只能修改出发时间", pax, bookings);
+        return -1;
+    }
+    if (id_changed) {
+        const Train *tpl =
+            seqlist_find_by_id((SeqList *)&state->templates, target_id);
+
+        if (tpl == nullptr) {
+            railsys_error_set(error, "请选择现有列车: %s", target_id);
+            return -1;
+        }
+        if (strcmp(tpl->current_station, old_from) != 0) {
+            railsys_error_set(
+                error, "列车当前站（%s）与车次出发站（%s）不一致，无法发车",
+                tpl->current_station, old_from);
+            return -1;
+        }
+        if (seqlist_find_by_id(&state->trains, target_id) != nullptr) {
+            railsys_error_set(error, "该列车今日已开行: %s", target_id);
+            return -1;
+        }
+    }
+    memset(&actual, 0, sizeof(actual));
+    snprintf(actual.id, sizeof(actual.id), "%s", target_id);
+    snprintf(actual.from, sizeof(actual.from), "%s", old_from);
+    snprintf(actual.to, sizeof(actual.to), "%s",
+             route_changed ? route->to : old_to);
+    snprintf(actual.depart, sizeof(actual.depart), "%s", depart);
+    snprintf(actual.current_station, sizeof(actual.current_station),
+             "%s", old_from);
+    if (!rail_station_allowed_terminal(state, actual.from) ||
+        !rail_station_allowed_terminal(state, actual.to)) {
+        railsys_error_set(error, "路线端点必须为特等站或一等站");
+        return -1;
+    }
+    if (route_changed) {
+        if (route->stop_count > 0) {
+            for (k = 0; k < route->stop_count; ++k) {
+                stops[k] = route->stops[k];
+            }
+            if (route_plan_explicit(state, &actual, stops,
+                                    route->stop_count, error) != 0) {
+                return -1;
+            }
+        } else if (route_plan_train(state, &actual, error) != 0) {
+            return -1;
+        }
+    } else if (old_stop_count > 0) {
+        for (k = 0; k < old_stop_count; ++k) {
+            stops[k] = old_stops[k];
+        }
+        if (route_plan_explicit(state, &actual, stops, old_stop_count,
+                                error) != 0) {
+            return -1;
+        }
+    } else if (route_plan_train(state, &actual, error) != 0) {
+        return -1;
+    }
+    if (id_changed) {
+        clear_train_seat_usage(state, old_id);
+        if (seqlist_del_by_id(&state->trains, old_id) != 0) {
+            railsys_error_set(error, "train not found: %s", old_id);
+            return -1;
+        }
+        if (seqlist_add(&state->trains, &actual) != 0) {
+            railsys_error_set(error, "车次数量已达上限");
+            return -1;
+        }
+        if (ensure_group_for_train(state, target_id, error) != 0) {
+            return -1;
+        }
+    } else {
+        if (route_changed) {
+            clear_train_seat_usage(state, old_id);
+        }
+        old = seqlist_find_by_id(&state->trains, old_id);
+        if (old == nullptr) {
+            railsys_error_set(error, "train not found: %s", old_id);
+            return -1;
+        }
+        *old = actual;
+    }
+    if (train_state_save(state, error) != 0 ||
+        route_state_save(state, error) != 0) {
+        return -1;
+    }
+    if (id_changed || route_changed) {
+        if (group_save_state(state->groups, state->group_count,
+                             error) != 0 ||
+            seat_state_save(state->groups, state->group_count,
+                            state->current_date, error) != 0) {
+            return -1;
+        }
+    }
+    (void)old_depart;
     return 0;
 }

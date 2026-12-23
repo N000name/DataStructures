@@ -589,18 +589,20 @@ int cmd_train_seed(RailsysState *state, int argc, char **argv)
     RailsysError error;
     int created = 0;
     int skipped = 0;
+    int missing = 0;
 
     (void)argv;
     if (argc != 0) {
         fprintf(stderr, "error: usage: railsys train seed\n");
         return 2;
     }
-    if (service_create_all_trains(state, &created, &skipped,
+    if (service_create_all_trains(state, &created, &skipped, &missing,
                                   &error) != 0) {
         fprintf(stderr, "error: %s\n", error.message);
         return 1;
     }
-    printf("created\t%d\nskipped\t%d\n", created, skipped);
+    printf("created\t%d\nskipped\t%d\nmissing\t%d\n", created,
+           skipped, missing);
     return 0;
 }
 
@@ -801,6 +803,73 @@ int cmd_ticket_transfer(RailsysState *state, int argc, char **argv)
                p->wait_minutes, p->train2, p->dep2, p->arr2,
                p->duration_minutes, p->detour_km, p->free_seats1,
                p->free_seats2);
+    }
+    return 0;
+}
+
+
+// 处理 train reassign：用现有列车修改某天某趟行程。
+int cmd_train_reassign(RailsysState *state, int argc, char **argv)
+{
+    const char *id = nullptr;
+    const char *train_id = nullptr;
+    const char *route_id = nullptr;
+    const char *depart = nullptr;
+    const Train *old;
+    Train snapshot;
+    char depart_buf[8];
+    RailsysError error;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--id") == 0) {
+            id = argv[i + 1];
+        } else if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--route") == 0) {
+            route_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--depart") == 0) {
+            depart = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (id == nullptr || train_id == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys train reassign --id <old_id> "
+                "--train <new_train_id> [--route <route_id>] "
+                "[--depart HH:MM]\n");
+        return 2;
+    }
+    old = seqlist_find_by_id(&state->trains, id);
+    if (old == nullptr) {
+        fprintf(stderr, "error: train not found: %s\n", id);
+        return 1;
+    }
+    snapshot = *old;
+    if (depart == nullptr) {
+        snprintf(depart_buf, sizeof(depart_buf), "%s", snapshot.depart);
+        depart = depart_buf;
+    }
+    if (service_train_trip_update(state, id, train_id,
+                                  route_id != nullptr ? route_id : "",
+                                  depart, &error) != 0) {
+        fprintf(stderr, "error: %s\n", error.message);
+        return 1;
+    }
+    {
+        const Train *updated =
+            seqlist_find_by_id(&state->trains, train_id);
+
+        if (updated != nullptr) {
+            printf("%s\t%s\t%s\t%s\t%s\n", updated->id, updated->from,
+                   updated->to, updated->depart, updated->arrive);
+        }
     }
     return 0;
 }

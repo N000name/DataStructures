@@ -101,7 +101,7 @@ private:
     void deleteTemplate();
     void showTemplateRoute();
     void showTrainRoute();
-    void editTrainDepart();
+    void editTrip();
     void deleteTrain();
 
     void createGroup();

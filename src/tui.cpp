@@ -3419,20 +3419,23 @@ static void tui_handle_create_key(TuiState *state, int key)
         break;
     case 'a':
     case 'A':
-        if (tui_confirm("确认为当天开行全部模板列车？[y/N]: ")) {
+        if (tui_confirm("按每日计划路线调度当前站可用列车开行？[y/N]: ")) {
             RailsysError error;
             int created = 0;
             int skipped = 0;
+            int missing = 0;
 
             if (service_create_all_trains(state->core, &created,
-                                          &skipped, &error) != 0) {
+                                          &skipped, &missing,
+                                          &error) != 0) {
                 tui_report_error(state, &error);
             } else {
                 state->create_selected = 0;
                 state->create_scroll = 0;
-                tui_set_message(state, 0,
-                                "已开行 %d 趟，跳过已存在 %d 趟",
-                                created, skipped);
+                tui_set_message(state,
+                                0,
+                                "已开行 %d 趟，跳过 %d 条，缺车路线 %d 条",
+                                created, skipped, missing);
             }
         }
         break;

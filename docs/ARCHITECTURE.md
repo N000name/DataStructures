@@ -5,7 +5,7 @@
 ```text
 数据层 data/
   静态数据：stations.csv / rail_lines.csv / routes.csv / daily_plan.csv
-            trains.csv / coach_types.csv / formation_templates.csv
+            trains.csv(330列=每日计划220×1.5) / coach_types.csv / formation_templates.csv
   运行状态：state/{trains,routes,groups,seats,bookings,passengers}/...
         │
 核心层 include/railsys.hpp + src/{loader,seqlist,slist,static_list,date,state,route,services}.cpp
@@ -28,6 +28,18 @@
 验证层 tests/test_core.cpp、verify.sh
 ```
 
+## 一键开行调度策略
+
+`service_create_all_trains`（以及空白日期自动开行）逐条处理每日计划路线：
+
+1. 若当天已有车次的经停序列与该路线一致 → 计入 skipped；
+2. 否则从列车模板中选择当前站等于路线出发站且当天未使用的列车：
+   - 优先路线默认编号列车（`daily_plan.csv` 的 id）；
+   - 其次同字头（G/D/C/K，自动套用相同编组模板）；
+   - 再次任意位于出发站的空闲列车；
+3. 选中后按路线经停站生成当日车次并确保编组存在；
+4. 出发站没有任何可用列车 → 计入 missing，不强行开行。
+
 ## 数据流
 
 1. `railsys_state_load_date` 装载静态数据与指定日期状态；
@@ -42,7 +54,7 @@
 | `loader.cpp` | 站点、线路、路线库、每日计划、列车模板、编组模板、座席/乘客/区间状态读写 |
 | `route.cpp` | 线路最短路、显式经停路线时刻、每日计划/路线库开局、轮换池兼容 |
 | `state.cpp` | 日期装载、日期切换、自动开行、按日期隔离 |
-| `services.cpp` | 车次生命周期、编组与座席、购票（自动/指定座位）、候选中转计算与多关键字排序、模板与路线管理、当前站实时计算 |
+| `services.cpp` | 车次生命周期、每日行程修改（更换现有列车/路线/时间）、编组与座席、购票（自动/指定座位）、候选中转计算与多关键字排序、模板与路线管理、当前站实时计算 |
 | `tui.cpp` | 全屏终端界面（管理员 + 购票） |
 | `cmds.cpp` | CLI 子命令（车次、编组、座席、购票、中转查询） |
 

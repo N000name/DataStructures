@@ -5,8 +5,8 @@
 
 #include <cstddef>
 
-#define MAX_TRAINS 256
-#define MAX_GROUPS 256
+#define MAX_TRAINS 352
+#define MAX_GROUPS 384
 #define SEAT_TOTAL 100
 #define MAX_COACH_TYPES 12
 #define MAX_FORMATION_TEMPLATES 8
@@ -569,9 +569,18 @@ int service_route_add(RailsysState *state, const char *name,
 int service_route_delete(RailsysState *state, const char *route_id,
                          RailsysError *error);
 
-// 一键从全部模板开行当天车次（跳过已创建），自动按路线池轮换终点。
+// 一键开行每日计划路线：逐条路线选择位于出发站的可用列车，
+// 优先匹配路线默认编号列车，其次同字头 / 任意空闲列车；
+// 已开行路线计入 skipped，缺少可用列车的路线计入 missing。
 int service_create_all_trains(RailsysState *state, int *created,
-                              int *skipped, RailsysError *error);
+                              int *skipped, int *missing,
+                              RailsysError *error);
+
+// 修改某天某趟行程：使用现有列车替换执行列车、可更换路线与出发时间。
+int service_train_trip_update(RailsysState *state, const char *old_id,
+                              const char *new_train_id,
+                              const char *route_id_or_empty,
+                              const char *depart, RailsysError *error);
 
 // 删除指定车次并保存状态，成功返回 0。
 int service_train_del(RailsysState *state, const char *id,
@@ -662,6 +671,9 @@ int service_seat_clear_coach(RailsysState *state, const char *train_id,
 int service_seat_free(RailsysState *state, const char *train_id,
                       const char *coach_id, const char *seat_id,
                       RailsysError *error);
+
+// 处理 train reassign 子命令。
+int cmd_train_reassign(RailsysState *state, int argc, char **argv);
 
 // 处理 train seed 与 train route 子命令。
 int cmd_train_seed(RailsysState *state, int argc, char **argv);

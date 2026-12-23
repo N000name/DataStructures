@@ -1176,6 +1176,363 @@ private:
     }
 };
 
+// 修改行程对话框：使用现有列车替换执行列车，可更换路线与出发时间
+class TrainTripDialog : public QDialog
+{
+public:
+    TrainTripDialog(QWidget *parent, RailsysState *state,
+                    const Train *oldTrain)
+        : QDialog(parent), state(state), old(*oldTrain)
+    {
+        snprintf(oldId, sizeof(oldId), "%s", oldTrain->id);
+        for (int i = 0; i < state->passengers.length; ++i) {
+            if (strcmp(state->passengers.data[i].train_id, oldId) == 0) {
+                ++paxCount;
+            }
+        }
+        for (int i = 0; i < state->bookings.length; ++i) {
+            if (strcmp(state->bookings.data[i].train_id, oldId) == 0) {
+                ++bookingCount;
+            }
+        }
+        hasRecords = paxCount > 0 || bookingCount > 0;
+        setWindowTitle(QStringLiteral("修改行程 - %1").arg(qs(oldId)));
+        resize(780, 640);
+        QVBoxLayout *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(18, 16, 18, 14);
+        layout->setSpacing(10);
+
+        QLabel *head = new QLabel(
+            QStringLiteral("修改 %1 的每日行程  %2 → %3")
+                .arg(qs(oldId), qs(old.from), qs(old.to)),
+            this);
+        head->setObjectName(QStringLiteral("sectionTitle"));
+        layout->addWidget(head);
+
+        QLabel *currentInfo = new QLabel(
+            QStringLiteral("当前：%1 → %2   发车 %3   到达 %4   经停 %5 站")
+                .arg(qs(old.from), qs(old.to), qs(old.depart),
+                     qs(old.arrive))
+                .arg(old.stop_count),
+            this);
+        currentInfo->setObjectName(QStringLiteral("previewBox"));
+        currentInfo->setWordWrap(true);
+        layout->addWidget(currentInfo);
+
+        if (hasRecords) {
+            QLabel *lockTip = new QLabel(
+                QStringLiteral("该车次已有 %1 位乘客、%2 条售票记录，"
+                               "按规则只能修改出发时间，不能更换列车或路线。")
+                    .arg(paxCount)
+                    .arg(bookingCount),
+                this);
+            lockTip->setObjectName(QStringLiteral("errorText"));
+            lockTip->setWordWrap(true);
+            layout->addWidget(lockTip);
+        }
+
+        QFormLayout *form = new QFormLayout();
+        form->setSpacing(10);
+        trainCombo = new QComboBox(this);
+        trainCombo->addItem(
+            QStringLiteral("%1（当前执行列车）").arg(qs(oldId)), qs(oldId));
+        {
+            std::vector<QString> candidates;
+            std::vector<QString> spareIds;
+
+            for (int i = 0; i < state->templates.length; ++i) {
+                const Train *tpl = &state->templates.data[i];
+
+                if (strcmp(tpl->id, oldId) == 0) {
+                    continue;
+                }
+                if (strcmp(tpl->current_station, old.from) != 0) {
+                    continue;
+                }
+                if (seqlist_find_by_id(&state->trains, tpl->id) !=
+                    nullptr) {
+                    continue;
+                }
+                spareIds.push_back(qs(tpl->id));
+            }
+            std::stable_sort(spareIds.begin(), spareIds.end(),
+                             [this](const QString &a, const QString &b) {
+                                 bool sameA =
+                                     a.toUtf8().constData()[0] == oldId[0];
+                                 bool sameB =
+                                     b.toUtf8().constData()[0] == oldId[0];
+
+                                 if (sameA != sameB) {
+                                     return sameA;
+                                 }
+                                 return a < b;
+                             });
+            for (const QString &sid : spareIds) {
+                trainCombo->addItem(
+                    QStringLiteral("%1（现有空闲列车）").arg(sid), sid);
+            }
+        }
+        routeCombo = new QComboBox(this);
+        routeCombo->addItem(
+            QStringLiteral("保持当前路线（%1 → %2，%3 站）")
+                .arg(qs(old.from), qs(old.to))
+                .arg(old.stop_count),
+            QString());
+        {
+            int restoreIndex = 0;
+
+            for (int i = 0; i < state->routes.length; ++i) {
+                const RouteDef *r = &state->routes.data[i];
+
+                if (strcmp(r->from, old.from) != 0) {
+                    continue;
+                }
+                routeCombo->addItem(
+                    QStringLiteral("%1  %2  %3 → %4（%5 站，默认 %6）")
+                        .arg(qs(r->id), qs(r->name), qs(r->from),
+                             qs(r->to))
+                        .arg(r->stop_count)
+                        .arg(qs(r->depart)),
+                    qs(r->id));
+                if (r->stop_count == old.stop_count &&
+                    strcmp(r->to, old.to) == 0) {
+                    bool same = true;
+
+                    for (int k = 0; k < r->stop_count; ++k) {
+                        if (strcmp(r->stops[k], old.stop_station[k]) !=
+                            0) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) {
+                        restoreIndex = routeCombo->count() - 1;
+                    }
+                }
+            }
+            routeCombo->setCurrentIndex(restoreIndex);
+        }
+        departEdit = new QTimeEdit(QTime(6, 0), this);
+        departEdit->setDisplayFormat("HH:mm");
+        {
+            int dep = hmToMinutes(old.depart);
+
+            if (dep >= 0) {
+                departEdit->setTime(QTime(dep / 60, dep % 60));
+            }
+        }
+        form->addRow(QStringLiteral("执行列车"), trainCombo);
+        form->addRow(QStringLiteral("运行路线"), routeCombo);
+        form->addRow(QStringLiteral("出发时间"), departEdit);
+        layout->addLayout(form);
+
+        if (hasRecords) {
+            trainCombo->setEnabled(false);
+            routeCombo->setEnabled(false);
+        }
+
+        previewLabel = new QLabel(this);
+        previewLabel->setObjectName(QStringLiteral("previewBox"));
+        previewLabel->setWordWrap(true);
+        previewLabel->setMinimumHeight(66);
+        layout->addWidget(previewLabel);
+
+        QLabel *tip = new QLabel(
+            QStringLiteral("说明：列车必须当前停靠在本行程出发站；"
+                           "更换列车或路线后原列车恢复为空闲，新车次按所选路线经停站与出发时间自动重算到达时刻；"
+                           "若已有乘客/售票记录则仅可修改出发时间。"),
+            this);
+        tip->setObjectName(QStringLiteral("muted"));
+        tip->setWordWrap(true);
+        layout->addWidget(tip);
+
+        errorLabel = new QLabel(this);
+        errorLabel->setObjectName(QStringLiteral("errorText"));
+        layout->addWidget(errorLabel);
+
+        QHBoxLayout *buttons = new QHBoxLayout();
+        QPushButton *cancelBtn = new QPushButton(QStringLiteral("取消"), this);
+        QPushButton *okBtn = new QPushButton(
+            QStringLiteral("确认修改"), this);
+        okBtn->setObjectName(QStringLiteral("primary"));
+        buttons->addStretch();
+        buttons->addWidget(cancelBtn);
+        buttons->addWidget(okBtn);
+        layout->addLayout(buttons);
+
+        connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+        connect(okBtn, &QPushButton::clicked, this, [this]() { submit(); });
+        connect(trainCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this](int) { updatePreview(); });
+        connect(routeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                this, [this, state](int) {
+                    if (hasRecords) {
+                        return;
+                    }
+                    int idx = routeCombo->currentIndex();
+                    if (idx > 0) {
+                        QString rid = routeCombo->currentData().toString();
+                        for (int i = 0; i < state->routes.length; ++i) {
+                            if (qs(state->routes.data[i].id) == rid) {
+                                int dep = hmToMinutes(
+                                    state->routes.data[i].depart);
+                                if (dep >= 0) {
+                                    departEdit->setTime(
+                                        QTime(dep / 60, dep % 60));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    updatePreview();
+                });
+        connect(departEdit, &QTimeEdit::timeChanged, this,
+                [this](const QTime &) { updatePreview(); });
+        updatePreview();
+    }
+
+    bool changed = false;
+    QString resultTrainId;
+
+private:
+    RailsysState *state;
+    Train old;
+    char oldId[16];
+    int paxCount = 0;
+    int bookingCount = 0;
+    bool hasRecords = false;
+    QComboBox *trainCombo = nullptr;
+    QComboBox *routeCombo = nullptr;
+    QTimeEdit *departEdit = nullptr;
+    QLabel *previewLabel = nullptr;
+    QLabel *errorLabel = nullptr;
+
+    bool resolvePreview(const char **fromOut, const char **toOut,
+                        const char *const **stopsOut, int *countOut,
+                        const RouteDef **routeOut, int *depOut)
+    {
+        static const RouteDef *route = nullptr;
+        static const char *stops[MAX_ROUTE_STOPS];
+        int idx = routeCombo->currentIndex();
+        QString rid = routeCombo->currentData().toString();
+
+        (void)idx;
+        *fromOut = old.from;
+        *toOut = old.to;
+        *countOut = old.stop_count;
+        route = nullptr;
+        for (int k = 0; k < old.stop_count; ++k) {
+            stops[k] = old.stop_station[k];
+        }
+        if (!rid.isEmpty() && !hasRecords) {
+            for (int i = 0; i < state->routes.length; ++i) {
+                if (qs(state->routes.data[i].id) == rid) {
+                    route = &state->routes.data[i];
+                    break;
+                }
+            }
+            if (route != nullptr) {
+                *toOut = route->to;
+                *countOut = route->stop_count;
+                for (int k = 0; k < route->stop_count; ++k) {
+                    stops[k] = route->stops[k];
+                }
+            }
+        }
+        *stopsOut = stops;
+        *routeOut = route;
+        *depOut = hmToMinutes(departEdit->time()
+                                  .toString(QStringLiteral("HH:mm"))
+                                  .toUtf8()
+                                  .constData());
+        return true;
+    }
+
+    void updatePreview()
+    {
+        if (previewLabel == nullptr) {
+            return;
+        }
+        QString trainId = trainCombo->currentData().toString();
+        QString depart = departEdit->time().toString(QStringLiteral("HH:mm"));
+        const char *from = old.from;
+        const char *to = old.to;
+        const char *const *stops = nullptr;
+        const RouteDef *route = nullptr;
+        int stopCount = old.stop_count;
+        int depMin = 0;
+        Train temp;
+        RailsysError error;
+        QString text;
+        RailsysError localError;
+        QString stopsText;
+
+        railsys_error_clear(&localError);
+        resolvePreview(&from, &to, &stops, &stopCount, &route, &depMin);
+        memset(&temp, 0, sizeof(temp));
+        snprintf(temp.id, sizeof(temp.id), "%s",
+                 trainId.toUtf8().constData());
+        snprintf(temp.from, sizeof(temp.from), "%s", from);
+        snprintf(temp.to, sizeof(temp.to), "%s", to);
+        snprintf(temp.depart, sizeof(temp.depart), "%s",
+                 depart.toUtf8().constData());
+        snprintf(temp.current_station, sizeof(temp.current_station),
+                 "%s", from);
+        if (stopCount > 0) {
+            if (route_plan_explicit(state, &temp, stops, stopCount,
+                                    &localError) != 0) {
+                previewLabel->setText(
+                    QStringLiteral("路线不可用：%1")
+                        .arg(qs(localError.message)));
+                return;
+            }
+            for (int k = 0; k < stopCount; ++k) {
+                if (k > 0) {
+                    stopsText += QStringLiteral(" → ");
+                }
+                stopsText += qs(stops[k]);
+            }
+        } else if (route_plan_train(state, &temp, &localError) == 0) {
+            for (int k = 0; k < temp.stop_count; ++k) {
+                if (k > 0) {
+                    stopsText += QStringLiteral(" → ");
+                }
+                stopsText += qs(temp.stop_station[k]);
+            }
+        } else {
+            previewLabel->setText(
+                QStringLiteral("路线不可用：%1")
+                    .arg(qs(localError.message)));
+            return;
+        }
+        text = QStringLiteral("执行列车：%1\n出发：%2    预计到达：%3\n经停：%4")
+                   .arg(trainId, depart, qs(temp.arrive), stopsText);
+        previewLabel->setText(text);
+        errorLabel->clear();
+        (void)error;
+    }
+
+    void submit()
+    {
+        QString trainId = trainCombo->currentData().toString();
+        QString routeId = routeCombo->currentData().toString();
+        QString depart = departEdit->time().toString(QStringLiteral("HH:mm"));
+        RailsysError error;
+
+        if (service_train_trip_update(
+                state, oldId, trainId.toUtf8().constData(),
+                routeId.toUtf8().constData(),
+                depart.toUtf8().constData(), &error) != 0) {
+            errorLabel->setText(qs(error.message));
+            return;
+        }
+        resultTrainId = trainId;
+        changed = true;
+        accept();
+    }
+};
+
+
 } // namespace
 
 AdminWindow::AdminWindow(QWidget *parent)
@@ -1311,7 +1668,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         routeBtn->setCursor(Qt::PointingHandCursor);
         QPushButton *paxBtn = new QPushButton(QStringLiteral("查看该车乘客"));
         paxBtn->setCursor(Qt::PointingHandCursor);
-        QPushButton *editBtn = new QPushButton(QStringLiteral("修改出发时间"));
+        QPushButton *editBtn = new QPushButton(QStringLiteral("修改行程"));
         QPushButton *delBtn = new QPushButton(QStringLiteral("删除车次"));
         delBtn->setObjectName(QStringLiteral("danger"));
         delBtn->setCursor(Qt::PointingHandCursor);
@@ -1334,7 +1691,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         connect(trainTable, &QTableWidget::cellDoubleClicked, this,
                 [this](int, int) { showTrainRoute(); });
         connect(editBtn, &QPushButton::clicked, this,
-                [this]() { editTrainDepart(); });
+                [this]() { editTrip(); });
         connect(delBtn, &QPushButton::clicked, this,
                 [this]() { deleteTrain(); });
         connect(clearFilterBtn, &QPushButton::clicked, this,
@@ -1389,7 +1746,7 @@ AdminWindow::AdminWindow(QWidget *parent)
             QStringLiteral("删除列车"));
         delBtn->setObjectName(QStringLiteral("danger"));
         QPushButton *seedBtn = new QPushButton(
-            QStringLiteral("一键开行全部默认路线"));
+            QStringLiteral("一键开行每日计划路线"));
         seedBtn->setObjectName(QStringLiteral("warn"));
         buttons->addWidget(newBtn);
         buttons->addWidget(runBtn);
@@ -1427,31 +1784,40 @@ AdminWindow::AdminWindow(QWidget *parent)
                 return;
             }
             if (QMessageBox::question(
-                    this, QStringLiteral("一键开行"),
-                    QStringLiteral("将为全部未开行列车按默认每日路线开行当天车次，"
-                                   "已开行列车自动跳过。\n\n是否继续？")) !=
-                QMessageBox::Yes) {
+                    this, QStringLiteral("一键开行每日计划路线"),
+                    QStringLiteral("将按每日计划逐条路线调度列车：\n"
+                                   "· 已开行路线自动跳过；\n"
+                                   "· 优先使用路线默认编号的列车；\n"
+                                   "· 若默认列车不在出发站或不存在，则从位于出发站的空闲列车中"
+                                   "优先选择同字头（同编组类型）列车，再选择任意列车；\n"
+                                   "· 出发站没有可用列车的路线计入“缺车”。\n\n"
+                                   "是否继续？")) != QMessageBox::Yes) {
                 return;
             }
             RailsysError error;
             int created = 0;
             int skipped = 0;
+            int missing = 0;
             if (service_create_all_trains(&state, &created, &skipped,
-                                          &error) != 0) {
+                                          &missing, &error) != 0) {
                 QMessageBox::warning(this, QStringLiteral("开行失败"),
                                      qs(error.message));
                 return;
             }
             refreshAll();
-            showMessage(QStringLiteral("已开行 %1 趟车次，跳过已存在 %2 趟")
-                            .arg(created)
-                            .arg(skipped));
+            showMessage(
+                QStringLiteral("已开行 %1 趟，跳过已开行路线 %2 条，缺车路线 %3 条")
+                    .arg(created)
+                    .arg(skipped)
+                    .arg(missing));
             if (QMessageBox::information(
                     this, QStringLiteral("开行完成"),
-                    QStringLiteral("新开行 %1 趟，跳过已存在 %2 趟。\n"
+                    QStringLiteral("新开行 %1 趟，跳过已开行路线 %2 条，"
+                                   "缺少可用列车的路线 %3 条。\n"
                                    "是否切换到车次页查看？")
                         .arg(created)
-                        .arg(skipped),
+                        .arg(skipped)
+                        .arg(missing),
                     QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
                 tabs->setCurrentIndex(0);
             }
@@ -2900,36 +3266,34 @@ void AdminWindow::showTrainRoute()
     dialog.exec();
 }
 
-void AdminWindow::editTrainDepart()
+void AdminWindow::editTrip()
 {
     const Train *train = selectedTrain();
+
     if (train == nullptr) {
         showMessage(QStringLiteral("请先选择车次"), true);
         return;
     }
     if (!date_can_edit(state.current_date, state.today)) {
-        showMessage(QStringLiteral("当前日期只读，无法修改车次"), true);
+        showMessage(QStringLiteral("当前日期只读，无法修改行程"), true);
         return;
     }
-    int dep = hmToMinutes(train->depart);
-    QTime time;
-    if (!pickTime(this, QStringLiteral("修改出发时间"),
-                  dep >= 0 ? dep / 60 : 8, dep >= 0 ? dep % 60 : 0,
-                  time)) {
-        return;
+    Train snapshot = *train;
+    TrainTripDialog dialog(this, &state, &snapshot);
+
+    if (dialog.exec() == QDialog::Accepted && dialog.changed) {
+        refreshAll();
+        const Train *updated = seqlist_find_by_id(
+            &state.trains, dialog.resultTrainId.toUtf8().constData());
+
+        if (updated != nullptr) {
+            showMessage(
+                QStringLiteral("已修改行程：执行列车 %1，%2 → %3，出发 %4，预计到达 %5")
+                    .arg(qs(updated->id), qs(updated->from),
+                         qs(updated->to), qs(updated->depart),
+                         qs(updated->arrive)));
+        }
     }
-    Train updated = *train;
-    RailsysError error;
-    snprintf(updated.depart, sizeof(updated.depart), "%s",
-             timeString(time).toUtf8().constData());
-    if (service_train_update(&state, train->id, &updated, &error) != 0) {
-        QMessageBox::warning(this, QStringLiteral("修改失败"),
-                             qs(error.message));
-        return;
-    }
-    refreshAll();
-    showMessage(QStringLiteral("已修改 %1 出发时间，新到达时间 %2")
-                    .arg(qs(updated.id), qs(updated.arrive)));
 }
 
 void AdminWindow::deleteTrain()
