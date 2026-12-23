@@ -12,3 +12,7 @@ data/state/seats/seats.csv
 data/state/trains/*.csv
 data/state/seats/*.csv
 data/state/passengers/*.csv
+data/state/bookings/*.csv
+data/state/routes/*.csv
+
+build-qt/

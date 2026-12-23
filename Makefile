@@ -4,7 +4,7 @@ CXX := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -Iinclude
 
 CORE_SRCS := src/loader.cpp src/seqlist.cpp src/slist.cpp \
-             src/static_list.cpp src/date.cpp src/state.cpp src/services.cpp
+             src/static_list.cpp src/date.cpp src/state.cpp src/route.cpp src/services.cpp
 APP_SRCS := src/main.cpp src/cmds.cpp src/tui.cpp
 
 CORE_OBJS := $(CORE_SRCS:.cpp=.o)
@@ -14,7 +14,7 @@ TARGET := railsys
 
 TEST_BIN := tests/test_core
 
-.PHONY: all clean asan test
+.PHONY: all qt run-qt clean clean-qt asan test
 
 all: $(TARGET)
 
@@ -40,3 +40,13 @@ clean:
 asan:
 	$(CXX) $(CXXFLAGS) -fsanitize=address -g \
 		$(CORE_SRCS) $(APP_SRCS) -o railsys_asan
+# Qt 图形界面（需要 qtbase5-dev 与 cmake）
+qt: librailsys_core.a
+	cmake -S qt -B build-qt -DCMAKE_BUILD_TYPE=Release
+	cmake --build build-qt -j
+
+run-qt: qt
+	./scripts/run_qt.sh
+
+clean-qt:
+	rm -rf build-qt qt/railsys-qt

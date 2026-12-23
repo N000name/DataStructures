@@ -5,14 +5,21 @@
 
 #include <cstddef>
 
-#define MAX_TRAINS 100
-#define MAX_GROUPS 50
+#define MAX_TRAINS 256
+#define MAX_GROUPS 256
 #define SEAT_TOTAL 100
 #define MAX_COACH_TYPES 12
 #define MAX_FORMATION_TEMPLATES 8
 #define MAX_PASSENGERS 512
+#define MAX_BOOKINGS 2048
+#define MAX_RAIL_LINES 64
+#define MAX_LINE_STOPS 48
+#define MAX_ROUTE_STOPS 40
+#define MAX_STATION_ROUTE_POOLS 64
+#define MAX_ROUTES 256
+#define MAX_ROUTE_POOL 32
 #define MAX_TEMPLATE_COACHES 20
-#define MAX_STATIONS 100
+#define MAX_STATIONS 256
 #define RAILSYS_VERSION "2.0"
 #define RAILSYS_ERROR_SIZE 192
 #define DATE_TEXT 11
@@ -25,6 +32,10 @@ typedef struct {
     char depart[8];
     char arrive[8];
     char current_station[32];
+    int stop_count;
+    char stop_station[MAX_ROUTE_STOPS][32];
+    char stop_arrive[MAX_ROUTE_STOPS][8];
+    char stop_depart[MAX_ROUTE_STOPS][8];
 } Train;
 
 // 管理车次的定长顺序表。
@@ -37,6 +48,7 @@ typedef struct {
 typedef struct {
     char city[32];
     char station[32];
+    char grade[16];
 } Station;
 
 // 站点总表。
@@ -99,8 +111,25 @@ typedef struct {
     char seat_id[8];
     char name[32];
     char id_number[24];
-    char contact[64];
+    char phone[16];
+    char email[64];
+    char board[32];
+    char alight[32];
 } Passenger;
+
+// 一条按区间占用的座席记录。
+typedef struct {
+    char train_id[16];
+    char coach_id[16];
+    char seat_id[8];
+    char board[32];
+    char alight[32];
+} SeatBooking;
+
+typedef struct {
+    SeatBooking data[MAX_BOOKINGS];
+    int length;
+} BookingList;
 
 typedef struct {
     Passenger data[MAX_PASSENGERS];
@@ -127,6 +156,93 @@ typedef struct {
     Coach *tail;
 } Group;
 
+// 一条铁路线路及其沿途车站、累计里程。
+typedef struct {
+    char station[32];
+    double km;
+} LineStop;
+
+typedef struct {
+    char id[16];
+    char name[32];
+    LineStop stops[MAX_LINE_STOPS];
+    int stop_count;
+} RailLine;
+
+typedef struct {
+    RailLine data[MAX_RAIL_LINES];
+    int length;
+} RailLineList;
+
+// 某站点某字头列车的路线池（按顺序轮换终点）。
+typedef struct {
+    char station[32];
+    char prefix;
+    char destinations[MAX_ROUTE_POOL][32];
+    int count;
+    int next_index;
+} StationRoutePool;
+
+typedef struct {
+    StationRoutePool data[MAX_STATION_ROUTE_POOLS];
+    int length;
+} StationRoutePoolList;
+
+// 一条每日固定开行的列车计划：区间与经停站。
+typedef struct {
+    char id[16];
+    char from[32];
+    char to[32];
+    char depart[8];
+    int stop_count;
+    char stops[MAX_ROUTE_STOPS][32];
+} DailyPlanService;
+
+typedef struct {
+    DailyPlanService data[MAX_TRAINS];
+    int length;
+} DailyPlanList;
+
+// 路线库条目：路线与列车分离管理。
+typedef struct {
+    char id[16];
+    char name[48];
+    int is_daily;
+    char from[32];
+    char to[32];
+    char depart[8];
+    int stop_count;
+    char stops[MAX_ROUTE_STOPS][32];
+} RouteDef;
+
+typedef struct {
+    RouteDef data[MAX_ROUTES];
+    int length;
+} RouteLibrary;
+
+// 中转方案：两程列车 + 中转站 + 时间与排序指标。
+#define MAX_TRANSFER_PLANS 64
+typedef struct {
+    char train1[16];
+    char train2[16];
+    char from[32];
+    char transfer[32];
+    char to[32];
+    char dep1[8];
+    char arr1[8];
+    char dep2[8];
+    char arr2[8];
+    int dep1_abs;
+    int arr1_abs;
+    int dep2_abs;
+    int arr2_abs;
+    int wait_minutes;
+    int duration_minutes;
+    int detour_km;
+    int free_seats1;
+    int free_seats2;
+} TransferPlan;
+
 // 核心运行时状态，由 main 或测试初始化，前端只通过服务层修改。
 typedef struct {
     SeqList trains;
@@ -134,7 +250,12 @@ typedef struct {
     StationList stations;
     CoachTypeList coach_types;
     FormationTemplateList formation_templates;
+    RailLineList rail_lines;
+    StationRoutePoolList station_routes;
+    DailyPlanList daily_plan;
+    RouteLibrary routes;
     PassengerList passengers;
+    BookingList bookings;
     Group groups[MAX_GROUPS];
     int group_count;
     char current_date[DATE_TEXT];
@@ -223,6 +344,62 @@ int coach_types_load(CoachTypeList *types, RailsysError *error);
 // 按类型编号查找，找不到返回 nullptr。
 const CoachType *coach_type_find(const CoachTypeList *types,
                                  const char *type_id);
+
+// 装载铁路线路表；文件不存在时为空。
+int load_rail_lines(const char *path, RailLineList *out, RailsysError *error);
+
+// 判断站点能否作为车次始发/终到站（特等、一等或线路末端站）。
+int rail_station_allowed_terminal(const RailsysState *state,
+                                  const char *station);
+
+// 装载站点+字头路线池文件。
+int load_station_routes(const char *path, StationRoutePoolList *out,
+                        RailsysError *error);
+
+// 取该站点该字头的下一个轮换终点，并推进轮换计数。
+int station_route_take(StationRoutePoolList *pools, const char *station,
+                       char prefix, char *out, size_t size);
+
+// 保存/装载轮换计数。
+int rotation_save(const StationRoutePoolList *pools, RailsysError *error);
+int rotation_load(StationRoutePoolList *pools, RailsysError *error);
+
+// 装载路线库 data/routes.csv。
+int load_routes(const char *path, RouteLibrary *out, RailsysError *error);
+
+// 保存路线库到 data/routes.csv。
+int routes_save(const RailsysState *state, RailsysError *error);
+
+// 装载每日列车计划。
+int load_daily_plan(const char *path, DailyPlanList *out,
+                    RailsysError *error);
+
+// 按给定经停站序列为车次生成到发时刻，成功返回 0。
+int route_plan_explicit(const RailsysState *state, Train *train,
+                        const char *const *stops, int stop_count,
+                        RailsysError *error);
+
+// 当日期尚无车次时，按每日计划自动开行并生成编组。
+int service_ensure_daily_trains(RailsysState *state, RailsysError *error);
+
+// 按最短路为车次生成经停站与到发时刻，成功返回 0。
+int route_plan_train(const RailsysState *state, Train *train,
+                     RailsysError *error);
+
+// 保存/装载指定日期的车次经停路线。
+int route_state_save(const RailsysState *state, RailsysError *error);
+int route_state_load(RailsysState *state, const char *date,
+                     RailsysError *error);
+
+// 装载/保存指定日期的区间座席占用记录。
+int booking_state_load(BookingList *bookings, const char *date,
+                       RailsysError *error);
+int booking_state_save(const BookingList *bookings, const char *date,
+                       RailsysError *error);
+
+// 移除某座席的全部区间占用记录。
+void booking_release_seat(BookingList *bookings, const char *train_id,
+                          const char *coach_id, const char *seat_id);
 
 // 装载指定日期的乘客名单；文件不存在时为空。
 int passenger_state_load(PassengerList *passengers, const char *date,
@@ -357,6 +534,45 @@ int service_train_add(RailsysState *state, const Train *train,
 int service_train_update(RailsysState *state, const char *id,
                          const Train *updated, RailsysError *error);
 
+// 计算列车当前站与运行状态：0 未发车，1 运行中，2 已到达。
+// 运行时当前站为上一个经过站，到达后为终点站。
+int service_train_live_status(const RailsysState *state,
+                              const Train *train, char out_station[32]);
+
+// 保存列车模板库到 data/trains.csv。
+int train_templates_save(const RailsysState *state, RailsysError *error);
+
+// 新增/删除列车模板（列车页“创建列车”）。
+int service_template_add(RailsysState *state, const char *id,
+                         const char *current_station, RailsysError *error);
+int service_template_del(RailsysState *state, const char *id,
+                         RailsysError *error);
+
+// 选择一条每日路线，由指定列车运行并在当天创建车次。
+int service_create_train_on_route(RailsysState *state,
+                                  const char *train_id, int route_index,
+                                  const char *depart, RailsysError *error);
+
+// 选择路线库中的路线（每日或自定义），由指定列车运行并创建当天车次。
+int service_create_train_on_route_def(RailsysState *state,
+                                      const char *train_id,
+                                      const char *route_id,
+                                      const char *depart,
+                                      RailsysError *error);
+
+// 新建自定义路线（非每日计划，初始为空路线，未添加列车）。
+int service_route_add(RailsysState *state, const char *name,
+                      const char *from, const char *to,
+                      const char *depart, RailsysError *error);
+
+// 删除自定义路线（每日计划路线不可删除）。
+int service_route_delete(RailsysState *state, const char *route_id,
+                         RailsysError *error);
+
+// 一键从全部模板开行当天车次（跳过已创建），自动按路线池轮换终点。
+int service_create_all_trains(RailsysState *state, int *created,
+                              int *skipped, RailsysError *error);
+
 // 删除指定车次并保存状态，成功返回 0。
 int service_train_del(RailsysState *state, const char *id,
                       RailsysError *error);
@@ -382,6 +598,7 @@ int service_group_pop_coach(RailsysState *state, const char *train_id,
                             char *popped_id, size_t popped_size,
                             RailsysError *error);
 
+
 // 为当前编组追加一名测试乘客并保存。
 int service_passenger_add_test(RailsysState *state,
                                const char *train_id,
@@ -402,6 +619,40 @@ int service_seat_alloc_selected(RailsysState *state, const char *train_id,
                                 const char *coach_id, const char *seat_id,
                                 RailsysError *error);
 
+// 校验身份证号码格式，错误时写入 error。
+int passenger_validate_id(const char *id_number, RailsysError *error);
+
+// 校验手机号码格式，错误时写入 error。
+int passenger_validate_phone(const char *phone, RailsysError *error);
+
+// 校验电子邮箱格式，错误时写入 error。
+int passenger_validate_email(const char *email, RailsysError *error);
+
+// 购票：为乘客分配一个空座并记录乘客信息。
+int service_passenger_purchase(RailsysState *state, const char *train_id,
+                               const char *type_id, const char *from,
+                               const char *to, const char *name,
+                               const char *id_number, const char *phone,
+                               const char *email, char *out_coach,
+                               size_t coach_size, char *out_seat,
+                               size_t seat_size, RailsysError *error);
+
+// 查询指定座席在指定区间是否可售（空闲或已有不重叠区间记录）。
+int service_seat_available_for_segment(const RailsysState *state,
+                                       const Train *train,
+                                       const Coach *coach,
+                                       const char *seat_id,
+                                       const char *from, const char *to);
+
+// 购票：按区间为乘客分配指定车厢与座位并出票。
+int service_passenger_purchase_seat(
+    RailsysState *state, const char *train_id, const char *type_id,
+    const char *from, const char *to, const char *name,
+    const char *id_number, const char *phone, const char *email,
+    const char *coach_id, const char *seat_id, char *out_coach,
+    size_t coach_size, char *out_seat, size_t seat_size,
+    RailsysError *error);
+
 // 清空指定车厢在当前日期的全部座席占用。
 int service_seat_clear_coach(RailsysState *state, const char *train_id,
                              const char *coach_id, int *cleared,
@@ -411,6 +662,23 @@ int service_seat_clear_coach(RailsysState *state, const char *train_id,
 int service_seat_free(RailsysState *state, const char *train_id,
                       const char *coach_id, const char *seat_id,
                       RailsysError *error);
+
+// 处理 train seed 与 train route 子命令。
+int cmd_train_seed(RailsysState *state, int argc, char **argv);
+int cmd_train_route(RailsysState *state, int argc, char **argv);
+
+// 查询直达/中转方案：sort_mode 0 到达最早 1 总历时最短 2 等待最短 3 出发最早。
+int service_find_transfer_plans(const RailsysState *state,
+                                const char *from, const char *to,
+                                int sort_mode, TransferPlan *out,
+                                int max_out, int *count,
+                                RailsysError *error);
+
+// 处理 ticket transfer 子命令。
+int cmd_ticket_transfer(RailsysState *state, int argc, char **argv);
+
+// 处理 ticket buy 子命令。
+int cmd_ticket_buy(RailsysState *state, int argc, char **argv);
 
 // 处理 train list 子命令。
 int cmd_train_list(RailsysState *state, int argc, char **argv);

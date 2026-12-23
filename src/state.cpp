@@ -257,7 +257,12 @@ void railsys_state_init(RailsysState *state)
     state->stations.length = 0;
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
+    state->rail_lines.length = 0;
+    state->station_routes.length = 0;
+    state->daily_plan.length = 0;
+    state->routes.length = 0;
     state->passengers.length = 0;
+    state->bookings.length = 0;
     group_init_all(state->groups, &state->group_count);
     state->current_date[0] = '\0';
     state->today[0] = '\0';
@@ -310,6 +315,22 @@ int railsys_state_load_date(RailsysState *state, const char *date,
                                  &state->coach_types, error) != 0) {
         return -1;
     }
+    if (load_rail_lines("data/rail_lines.csv", &state->rail_lines,
+                        error) != 0) {
+        return -1;
+    }
+    if (load_station_routes("data/station_routes.csv",
+                            &state->station_routes, error) != 0) {
+        return -1;
+    }
+    if (load_daily_plan("data/daily_plan.csv", &state->daily_plan,
+                        error) != 0) {
+        return -1;
+    }
+    if (load_routes("data/routes.csv", &state->routes, error) != 0) {
+        return -1;
+    }
+    rotation_load(&state->station_routes, error);
     if (group_load_state(state->groups, &state->group_count,
                          &state->coach_types, error) != 0) {
         return -1;
@@ -320,10 +341,19 @@ int railsys_state_load_date(RailsysState *state, const char *date,
     if (train_state_load(state, error) != 0) {
         return -1;
     }
+    if (route_state_load(state, date, error) != 0) {
+        return -1;
+    }
+    if (service_ensure_daily_trains(state, error) != 0) {
+        return -1;
+    }
     migrate_legacy_seat_file(state, date);
     group_reset_seats(state->groups, state->group_count);
     if (seat_state_load(state->groups, state->group_count, date,
                         error) != 0) {
+        return -1;
+    }
+    if (booking_state_load(&state->bookings, date, error) != 0) {
         return -1;
     }
     return passenger_state_load(&state->passengers, date, error);
@@ -339,6 +369,12 @@ int railsys_state_switch_date(RailsysState *state, const char *date,
     }
     snprintf(state->current_date, sizeof(state->current_date), "%s", date);
     if (train_state_load(state, error) != 0) {
+        return -1;
+    }
+    if (route_state_load(state, date, error) != 0) {
+        return -1;
+    }
+    if (service_ensure_daily_trains(state, error) != 0) {
         return -1;
     }
     migrate_legacy_seat_file(state, date);
@@ -392,7 +428,12 @@ void railsys_state_destroy(RailsysState *state)
     state->stations.length = 0;
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
+    state->rail_lines.length = 0;
+    state->station_routes.length = 0;
+    state->daily_plan.length = 0;
+    state->routes.length = 0;
     state->passengers.length = 0;
+    state->bookings.length = 0;
     state->current_date[0] = '\0';
     state->today[0] = '\0';
 }

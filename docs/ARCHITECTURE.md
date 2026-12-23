@@ -1,0 +1,77 @@
+# railsys 项目架构说明
+
+## 分层结构
+
+```text
+数据层 data/
+  静态数据：stations.csv / rail_lines.csv / routes.csv / daily_plan.csv
+            trains.csv / coach_types.csv / formation_templates.csv
+  运行状态：state/{trains,routes,groups,seats,bookings,passengers}/...
+        │
+核心层 include/railsys.hpp + src/{loader,seqlist,slist,static_list,date,state,route,services}.cpp
+  手工数据结构（顺序表、单链表、静态链表、栈）
+  loader    CSV 装载与保存
+  route     线路最短路、车次经停时刻计算、按路线库生成车次
+  state     按日期装载/切换状态；无车次时自动开行每日计划
+  services  业务服务：车次/编组/座席/购票/中转/模板/路线/运行状态
+        │
+前端层
+  CLI/TUI：src/main.cpp、src/cmds.cpp、src/tui.cpp
+  Qt GUI ：qt/
+    main.cpp       入口选择窗口、全局主题初始化、中文输入准备
+    theme.h        全局 QSS 主题、字体、窗口图标
+    common.h       Qt 侧公共工具（区间余票、时刻、座席可用性等）
+    adminwindow.*  管理员窗口：车次/列车/路线/运行图/站点/编组/乘客
+    ticketwindow.* 购票窗口：直达/中转五步向导
+    diagram.*      图形化列车运行图自定义控件
+        │
+验证层 tests/test_core.cpp、verify.sh
+```
+
+## 数据流
+
+1. `railsys_state_load_date` 装载静态数据与指定日期状态；
+2. 若当天没有车次，调用 `service_ensure_daily_trains` 按 `daily_plan.csv` 自动开行 220 趟列车并生成编组；
+3. 所有修改通过 `service_*` 接口完成并立即保存到 `data/state/YYYY-MM-DD` 对应文件；
+4. 前端只读状态或调用服务接口，不直接修改核心结构体。
+
+## 核心模块职责
+
+| 模块 | 职责 |
+| --- | --- |
+| `loader.cpp` | 站点、线路、路线库、每日计划、列车模板、编组模板、座席/乘客/区间状态读写 |
+| `route.cpp` | 线路最短路、显式经停路线时刻、每日计划/路线库开局、轮换池兼容 |
+| `state.cpp` | 日期装载、日期切换、自动开行、按日期隔离 |
+| `services.cpp` | 车次生命周期、编组与座席、购票（自动/指定座位）、候选中转计算与多关键字排序、模板与路线管理、当前站实时计算 |
+| `tui.cpp` | 全屏终端界面（管理员 + 购票） |
+| `cmds.cpp` | CLI 子命令（车次、编组、座席、购票、中转查询） |
+
+## Qt 图形界面结构
+
+- **全局主题 `theme.h`**：深蓝渐变顶栏、卡片、圆角按钮、表格与状态色，窗口图标在程序内绘制；
+- **管理员窗口**：顶栏（日历日期选择、摘要、返回主菜单、F5 刷新）、7 个页签；
+- **购票窗口**：顶栏 + 步骤条，先选行程再在同一界面用醒目的“直达 / 中转”切换按钮选择模式；
+- **运行图控件 `diagram.*`**：
+  - 数据：读取 `rail_lines.csv` 选中的线路站序与当天所有车次经停时刻；
+  - 计算：解析每趟列车在所选线路上的站序点与绝对时刻，保留站序单调的轨迹；
+  - 绘制：横轴 0:00–24:00（及次日 0:00–6:00），纵轴线路站序，斜线为列车运行线；
+    G/D/C/K 分色，当前时刻红虚线，特等/一等站高亮，图例与区段统计；
+  - 交互：鼠标悬停高亮运行线并显示车次、到发、状态、当前站；点击打开路线详情。
+
+## 中转方案算法
+
+`service_find_transfer_plans`：
+
+1. 基于 `rail_lines.csv` 构建无向加权图，Dijkstra 求出发地/目的地到各站最短里程；
+2. 枚举中转站，绕行里程 = dist(A,C)+dist(C,B)-dist(A,B)，过滤 >350 km；
+3. 枚举两程车次组合，要求不同车次、等待 15–360 分钟、跨日时刻累加；
+4. 计算总历时、等待、绕行、两程余票（复用区间座席逻辑）；
+5. 按 4 种排序模式的多关键字比较保留 Top 候选，输出前 64 个可行方案。
+
+## 代码整理说明
+
+- 新增独立模块 `qt/diagram.h/.cpp`，避免继续膨胀 `adminwindow.cpp`；
+- 删除历史遗留死代码：旧版 `service_ticket_purchase`/`TicketResult`、Qt 未使用的旧模板创建函数与旧站级标签辅助；
+- 新增 `TrainDiagramWidget::setSource` 合并状态与线路更新，避免重复重建；
+- `Makefile` 增加 `run-qt` 目标；`CMakeLists.txt` 纳入新模块；
+- 统一 Qt 主题与布局规范，数据层与界面层边界保持清晰。

@@ -9,7 +9,9 @@ static const Cmd kCommands[] = {
     {"train", "list", cmd_train_list, "列出全部车次"},
     {"train", "add", cmd_train_add, "新增车次"},
     {"train", "update", cmd_train_update, "修改车次信息"},
-    {"train", "del", cmd_train_del, "删除车次"},
+    {"train", "del", cmd_train_del, "删除车次及其座席、乘客记录"},
+    {"train", "seed", cmd_train_seed, "一键开行当日全部模板列车"},
+    {"train", "route", cmd_train_route, "查看车次经停路线"},
     {"group", "list", cmd_group_list, "列出全部车组"},
     {"group", "add", cmd_group_add, "新增车组"},
     {"group", "update", cmd_group_update, "修改车厢类型"},
@@ -17,6 +19,8 @@ static const Cmd kCommands[] = {
     {"seat", "alloc", cmd_seat_alloc, "分配座席"},
     {"seat", "free", cmd_seat_free, "释放座席"},
     {"seat", "list", cmd_seat_list, "列出已占用座席"},
+    {"ticket", "buy", cmd_ticket_buy, "按区间购票并出票"},
+    {"ticket", "transfer", cmd_ticket_transfer, "查询中转优选方案"},
 };
 
 static const int kCommandCount =
@@ -26,6 +30,8 @@ static const int kCommandCount =
 static void print_usage(void)
 {
     printf("用法: railsys <noun> <action> [参数]\n");
+    printf("      railsys train seed\n");
+    printf("      railsys train route --id <id>\n");
     printf("      railsys train list [--date YYYY-MM-DD] "
            "[--from 站名] [--to 站名]\n");
     printf("      railsys tui [--date YYYY-MM-DD]\n");
@@ -54,13 +60,14 @@ static void print_usage(void)
     printf("  [ / ]\t\t前一天/后一天\n");
     printf("  Y / H\t\t输入日期/回到今天\n");
     printf("\nTUI 页面:\n");
+    printf("  启动\t\t先选择购票系统或管理员系统\n");
     printf("  Tab\t\t在 车次/列车/编组 之间切换\n");
     printf("  q\t\t返回上一页（与 Tab 相反）\n");
     printf("  车次页\t选择、修改、删除；F 分项筛选（空项跳过）\n");
-    printf("  列车页\tEnter 方向键选终点与时间；起点=当前站\n");
+    printf("  列车页\tEnter 按每日计划创建；A 一键开行全部车次\n");
     printf("  P\t\t打开/关闭站点页（不作为顶层页签）\n");
     printf("  乘客页\t↑↓ 查看；A 添加空记录；q 返回座席\n");
-    printf("  编组页\tEnter 座席；座席页 Enter 乘客；q 返回\n");
+    printf("  编组页\tEnter 座席；F 筛选车次；X 清空座席\n");
 
     printf("\n车次站点规则:\n");
     printf("  起点和终点必须在 data/stations.csv 中\n");
@@ -76,7 +83,7 @@ static void print_usage(void)
     printf("  A\t\t分配当前选中的空闲座席\n");
     printf("  M\t\t从空闲链表按顺序批量分配\n");
     printf("  F\t\t释放当前选中的已占用座席\n");
-    printf("  q\t\t返回上一级页面；Esc 仅用于退出 TUI\n");
+    printf("  q\t\t返回上一级；车次页 q 回到系统选择；Esc 退出\n");
 }
 
 // 按 noun/action 查找并执行子命令；未找到时返回用法错误。

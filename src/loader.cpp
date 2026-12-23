@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <sys/stat.h>
+#include <stdlib.h>
 #include <cstring>
 
 #define LINE_SIZE 1024
@@ -193,13 +194,13 @@ int load_stations(const char *path, StationList *out, RailsysError *error)
     while (fgets(line, sizeof(line), file) != nullptr) {
         char *city;
         char *station;
-        char *extra;
+        char *grade;
 
         ++line_no;
         city = strtok(line, ",\r\n");
         station = strtok(nullptr, ",\r\n");
-        extra = strtok(nullptr, ",\r\n");
-        if (city == nullptr || station == nullptr || extra != nullptr) {
+        grade = strtok(nullptr, ",\r\n");
+        if (city == nullptr || station == nullptr) {
             fclose(file);
             railsys_error_set(error, "bad station line %d in %s",
                               line_no + 1, path);
@@ -214,6 +215,9 @@ int load_stations(const char *path, StationList *out, RailsysError *error)
                    sizeof(out->data[out->length].city), city);
         copy_field(out->data[out->length].station,
                    sizeof(out->data[out->length].station), station);
+        copy_field(out->data[out->length].grade,
+                   sizeof(out->data[out->length].grade),
+                   grade != nullptr ? grade : "二等站");
         ++out->length;
     }
     fclose(file);
@@ -461,7 +465,7 @@ int passenger_state_load(PassengerList *passengers, const char *date,
         return -1;
     }
     while (fgets(line, sizeof(line), file) != nullptr) {
-        char *fields[6];
+        char *fields[9];
         int count = 0;
         char *cursor = line;
         size_t len;
@@ -473,14 +477,15 @@ int passenger_state_load(PassengerList *passengers, const char *date,
             line[--len] = '\0';
         }
         fields[count++] = cursor;
-        while (*cursor != '\0' && count < 6) {
+        while (*cursor != '\0' && count < 9) {
             if (*cursor == ',') {
                 *cursor = '\0';
                 fields[count++] = cursor + 1;
             }
             ++cursor;
         }
-        if (count != 6 || passengers->length >= MAX_PASSENGERS) {
+        if ((count != 6 && count != 7 && count != 9) ||
+            passengers->length >= MAX_PASSENGERS) {
             fclose(file);
             railsys_error_set(error, "bad passenger at %s line %d",
                               path, line_no + 1);
@@ -498,8 +503,24 @@ int passenger_state_load(PassengerList *passengers, const char *date,
                    fields[3]);
         copy_field(passengers->data[passengers->length].id_number, 24,
                    fields[4]);
-        copy_field(passengers->data[passengers->length].contact, 64,
-                   fields[5]);
+        if (count >= 7) {
+            copy_field(passengers->data[passengers->length].phone, 16,
+                       fields[5]);
+            copy_field(passengers->data[passengers->length].email, 64,
+                       fields[6]);
+            if (count == 9) {
+                copy_field(passengers->data[passengers->length].board, 32,
+                           fields[7]);
+                copy_field(passengers->data[passengers->length].alight, 32,
+                           fields[8]);
+            }
+        } else if (strchr(fields[5], '@') != nullptr) {
+            copy_field(passengers->data[passengers->length].email, 64,
+                       fields[5]);
+        } else {
+            copy_field(passengers->data[passengers->length].phone, 16,
+                       fields[5]);
+        }
         ++passengers->length;
     }
     fclose(file);
@@ -523,7 +544,7 @@ int passenger_state_save(const PassengerList *passengers,
         return -1;
     }
     if (fprintf(file,
-                "train_id,coach_id,seat_id,name,id_number,contact\n") < 0) {
+                "train_id,coach_id,seat_id,name,id_number,phone,email,board,alight\n") < 0) {
         fclose(file);
         railsys_error_set(error, "cannot write passenger file: %s", path);
         return -1;
@@ -531,9 +552,10 @@ int passenger_state_save(const PassengerList *passengers,
     for (i = 0; i < passengers->length; ++i) {
         const Passenger *p = &passengers->data[i];
 
-        if (fprintf(file, "%s,%s,%s,%s,%s,%s\n", p->train_id,
-                    p->coach_id, p->seat_id, p->name, p->id_number,
-                    p->contact) < 0) {
+        if (fprintf(file, "%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
+                    p->train_id, p->coach_id, p->seat_id, p->name,
+                    p->id_number, p->phone, p->email, p->board,
+                    p->alight) < 0) {
             fclose(file);
             railsys_error_set(error,
                               "cannot write passenger file: %s", path);
@@ -542,6 +564,509 @@ int passenger_state_save(const PassengerList *passengers,
     }
     if (fclose(file) != 0) {
         railsys_error_set(error, "cannot write passenger file: %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+
+// 装载铁路线路表；文件不存在时为空。
+int load_rail_lines(const char *path, RailLineList *out, RailsysError *error)
+{
+    FILE *file;
+    char line[256];
+    char *save = nullptr;
+
+    out->length = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open rail line file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad rail line header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *lid;
+        char *lname;
+        char *seq_text;
+        char *station;
+        char *km_text;
+        RailLine *target = nullptr;
+        int i;
+
+        lid = strtok_r(line, ",\r\n", &save);
+        lname = strtok_r(nullptr, ",\r\n", &save);
+        seq_text = strtok_r(nullptr, ",\r\n", &save);
+        station = strtok_r(nullptr, ",\r\n", &save);
+        km_text = strtok_r(nullptr, ",\r\n", &save);
+        if (lid == nullptr || lname == nullptr || seq_text == nullptr ||
+            station == nullptr || km_text == nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad rail line in %s", path);
+            return -1;
+        }
+        for (i = 0; i < out->length; ++i) {
+            if (strcmp(out->data[i].id, lid) == 0) {
+                target = &out->data[i];
+                break;
+            }
+        }
+        if (target == nullptr) {
+            if (out->length >= MAX_RAIL_LINES) {
+                fclose(file);
+                railsys_error_set(error, "too many rail lines in %s", path);
+                return -1;
+            }
+            target = &out->data[out->length++];
+            memset(target, 0, sizeof(*target));
+            copy_field(target->id, sizeof(target->id), lid);
+            copy_field(target->name, sizeof(target->name), lname);
+        }
+        if (target->stop_count >= MAX_LINE_STOPS) {
+            fclose(file);
+            railsys_error_set(error, "too many stops on line %s", lid);
+            return -1;
+        }
+        copy_field(target->stops[target->stop_count].station,
+                   sizeof(target->stops[0].station), station);
+        target->stops[target->stop_count].km = strtod(km_text, nullptr);
+        ++target->stop_count;
+    }
+    fclose(file);
+    return 0;
+}
+
+
+// 装载指定日期的区间座席记录。
+int booking_state_load(BookingList *bookings, const char *date,
+                       RailsysError *error)
+{
+    char path[256];
+    FILE *file;
+
+    bookings->length = 0;
+    snprintf(path, sizeof(path), "data/state/bookings/%s.csv", date);
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open booking file: %s", path);
+        return -1;
+    }
+    {
+        char line[512];
+
+        if (fgets(line, sizeof(line), file) == nullptr) {
+            fclose(file);
+            return 0;
+        }
+        while (fgets(line, sizeof(line), file) != nullptr) {
+            char *fields[5];
+            int count = 0;
+            char *cursor = line;
+            size_t len = strlen(line);
+
+            while (len > 0 && (line[len - 1] == '\n' ||
+                               line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            fields[count++] = cursor;
+            while (*cursor != '\0' && count < 5) {
+                if (*cursor == ',') {
+                    *cursor = '\0';
+                    fields[count++] = cursor + 1;
+                }
+                ++cursor;
+            }
+            if (count != 5 || bookings->length >= MAX_BOOKINGS) {
+                fclose(file);
+                railsys_error_set(error, "bad booking in %s", path);
+                return -1;
+            }
+            memset(&bookings->data[bookings->length], 0,
+                   sizeof(bookings->data[0]));
+            copy_field(bookings->data[bookings->length].train_id, 16,
+                       fields[0]);
+            copy_field(bookings->data[bookings->length].coach_id, 16,
+                       fields[1]);
+            copy_field(bookings->data[bookings->length].seat_id, 8,
+                       fields[2]);
+            copy_field(bookings->data[bookings->length].board, 32,
+                       fields[3]);
+            copy_field(bookings->data[bookings->length].alight, 32,
+                       fields[4]);
+            ++bookings->length;
+        }
+    }
+    fclose(file);
+    return 0;
+}
+
+// 保存指定日期的区间座席记录。
+int booking_state_save(const BookingList *bookings, const char *date,
+                       RailsysError *error)
+{
+    char path[256];
+    FILE *file;
+    int i;
+
+    (void)mkdir("data/state/bookings", 0755);
+    snprintf(path, sizeof(path), "data/state/bookings/%s.csv", date);
+    file = fopen(path, "w");
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot write booking file: %s", path);
+        return -1;
+    }
+    if (fprintf(file, "train_id,coach_id,seat_id,board,alight\n") < 0) {
+        fclose(file);
+        railsys_error_set(error, "cannot write booking file: %s", path);
+        return -1;
+    }
+    for (i = 0; i < bookings->length; ++i) {
+        const SeatBooking *b = &bookings->data[i];
+
+        if (fprintf(file, "%s,%s,%s,%s,%s\n", b->train_id, b->coach_id,
+                    b->seat_id, b->board, b->alight) < 0) {
+            fclose(file);
+            railsys_error_set(error, "cannot write booking file: %s",
+                              path);
+            return -1;
+        }
+    }
+    if (fclose(file) != 0) {
+        railsys_error_set(error, "cannot write booking file: %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+// 移除某座席的全部区间占用记录。
+void booking_release_seat(BookingList *bookings, const char *train_id,
+                          const char *coach_id, const char *seat_id)
+{
+    int i;
+    int kept = 0;
+
+    for (i = 0; i < bookings->length; ++i) {
+        const SeatBooking *b = &bookings->data[i];
+
+        if (strcmp(b->train_id, train_id) == 0 &&
+            strcmp(b->coach_id, coach_id) == 0 &&
+            strcmp(b->seat_id, seat_id) == 0) {
+            continue;
+        }
+        bookings->data[kept++] = bookings->data[i];
+    }
+    bookings->length = kept;
+}
+
+
+// 装载站点+字头路线池文件。
+int load_station_routes(const char *path, StationRoutePoolList *out,
+                        RailsysError *error)
+{
+    FILE *file;
+    char line[256];
+    char *save = nullptr;
+
+    out->length = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open station route file: %s",
+                          path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad station route header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *station;
+        char *prefix;
+        char *seq_text;
+        char *dest;
+        StationRoutePool *pool = nullptr;
+        int i;
+
+        station = strtok_r(line, ",\r\n", &save);
+        prefix = strtok_r(nullptr, ",\r\n", &save);
+        seq_text = strtok_r(nullptr, ",\r\n", &save);
+        dest = strtok_r(nullptr, ",\r\n", &save);
+        if (station == nullptr || prefix == nullptr ||
+            seq_text == nullptr || dest == nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad station route in %s", path);
+            return -1;
+        }
+        (void)seq_text;
+        for (i = 0; i < out->length; ++i) {
+            if (out->data[i].prefix == prefix[0] &&
+                strcmp(out->data[i].station, station) == 0) {
+                pool = &out->data[i];
+                break;
+            }
+        }
+        if (pool == nullptr) {
+            if (out->length >= MAX_STATION_ROUTE_POOLS) {
+                fclose(file);
+                railsys_error_set(error,
+                                  "too many station route pools in %s",
+                                  path);
+                return -1;
+            }
+            pool = &out->data[out->length++];
+            memset(pool, 0, sizeof(*pool));
+            copy_field(pool->station, sizeof(pool->station), station);
+            pool->prefix = prefix[0];
+        }
+        if (pool->count >= MAX_ROUTE_POOL) {
+            fclose(file);
+            railsys_error_set(error, "route pool is full: %s/%c",
+                              station, prefix[0]);
+            return -1;
+        }
+        copy_field(pool->destinations[pool->count],
+                   sizeof(pool->destinations[0]), dest);
+        ++pool->count;
+    }
+    fclose(file);
+    return 0;
+}
+
+
+// 装载每日列车计划文件。
+int load_daily_plan(const char *path, DailyPlanList *out, RailsysError *error)
+{
+    FILE *file;
+    char line[2048];
+    char *save_outer = nullptr;
+    char *save_inner = nullptr;
+
+    out->length = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open daily plan file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad daily plan header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *id;
+        char *from;
+        char *to;
+        char *depart;
+        char *stops;
+        DailyPlanService *svc;
+        char *token;
+        char *cursor;
+
+        id = strtok_r(line, ",\r\n", &save_outer);
+        from = strtok_r(nullptr, ",\r\n", &save_outer);
+        to = strtok_r(nullptr, ",\r\n", &save_outer);
+        depart = strtok_r(nullptr, ",\r\n", &save_outer);
+        stops = strtok_r(nullptr, ",\r\n", &save_outer);
+        if (id == nullptr || from == nullptr || to == nullptr ||
+            depart == nullptr || stops == nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad daily plan line in %s", path);
+            return -1;
+        }
+        if (out->length >= MAX_TRAINS) {
+            fclose(file);
+            railsys_error_set(error, "too many daily plan entries");
+            return -1;
+        }
+        svc = &out->data[out->length];
+        memset(svc, 0, sizeof(*svc));
+        copy_field(svc->id, sizeof(svc->id), id);
+        copy_field(svc->from, sizeof(svc->from), from);
+        copy_field(svc->to, sizeof(svc->to), to);
+        copy_field(svc->depart, sizeof(svc->depart), depart);
+        cursor = stops;
+        while ((token = strtok_r(cursor, "|", &save_inner)) != nullptr) {
+            cursor = nullptr;
+            if (svc->stop_count >= MAX_ROUTE_STOPS) {
+                fclose(file);
+                railsys_error_set(error, "too many stops in daily plan");
+                return -1;
+            }
+            copy_field(svc->stops[svc->stop_count],
+                       sizeof(svc->stops[0]), token);
+            ++svc->stop_count;
+        }
+        ++out->length;
+    }
+    fclose(file);
+    return 0;
+}
+
+
+// 保存列车模板库。
+int train_templates_save(const RailsysState *state, RailsysError *error)
+{
+    FILE *file = fopen("data/trains.csv", "w");
+    int i;
+
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot write train templates: %s",
+                          "data/trains.csv");
+        return -1;
+    }
+    if (fprintf(file, "id,current_station\n") < 0) {
+        fclose(file);
+        railsys_error_set(error, "cannot write train templates");
+        return -1;
+    }
+    for (i = 0; i < state->templates.length; ++i) {
+        const Train *t = &state->templates.data[i];
+
+        if (fprintf(file, "%s,%s\n", t->id, t->current_station) < 0) {
+            fclose(file);
+            railsys_error_set(error, "cannot write train templates");
+            return -1;
+        }
+    }
+    if (fclose(file) != 0) {
+        railsys_error_set(error, "cannot save train templates");
+        return -1;
+    }
+    return 0;
+}
+
+
+// 装载路线库。
+int load_routes(const char *path, RouteLibrary *out, RailsysError *error)
+{
+    FILE *file;
+    char line[4096];
+
+    out->length = 0;
+    file = fopen(path, "r");
+    if (file == nullptr) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        railsys_error_set(error, "cannot open routes file: %s", path);
+        return -1;
+    }
+    if (fgets(line, sizeof(line), file) == nullptr) {
+        fclose(file);
+        railsys_error_set(error, "bad routes header in %s", path);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), file) != nullptr) {
+        char *save = nullptr;
+        char *id = strtok_r(line, ",\r\n", &save);
+        char *name = strtok_r(nullptr, ",\r\n", &save);
+        char *daily = strtok_r(nullptr, ",\r\n", &save);
+        char *from = strtok_r(nullptr, ",\r\n", &save);
+        char *to = strtok_r(nullptr, ",\r\n", &save);
+        char *depart = strtok_r(nullptr, ",\r\n", &save);
+        char *stops = strtok_r(nullptr, ",\r\n", &save);
+        RouteDef *route;
+
+        if (id == nullptr || name == nullptr || daily == nullptr ||
+            from == nullptr || to == nullptr || depart == nullptr ||
+            stops == nullptr) {
+            fclose(file);
+            railsys_error_set(error, "bad route line in %s", path);
+            return -1;
+        }
+        if (out->length >= MAX_ROUTES) {
+            fclose(file);
+            railsys_error_set(error, "too many routes");
+            return -1;
+        }
+        route = &out->data[out->length];
+        memset(route, 0, sizeof(*route));
+        copy_field(route->id, sizeof(route->id), id);
+        copy_field(route->name, sizeof(route->name), name);
+        route->is_daily = atoi(daily) != 0 ? 1 : 0;
+        copy_field(route->from, sizeof(route->from), from);
+        copy_field(route->to, sizeof(route->to), to);
+        copy_field(route->depart, sizeof(route->depart), depart);
+        {
+            char *cursor = stops;
+            char *token;
+            char *inner = nullptr;
+
+            while ((token = strtok_r(cursor, "|", &inner)) != nullptr) {
+                cursor = nullptr;
+                if (route->stop_count >= MAX_ROUTE_STOPS) {
+                    fclose(file);
+                    railsys_error_set(error, "too many stops in route");
+                    return -1;
+                }
+                copy_field(route->stops[route->stop_count],
+                           sizeof(route->stops[0]), token);
+                ++route->stop_count;
+            }
+        }
+        ++out->length;
+    }
+    fclose(file);
+    return 0;
+}
+
+// 保存路线库。
+int routes_save(const RailsysState *state, RailsysError *error)
+{
+    FILE *file = fopen("data/routes.csv", "w");
+    int i;
+
+    if (file == nullptr) {
+        railsys_error_set(error, "cannot write routes file");
+        return -1;
+    }
+    if (fprintf(file, "route_id,route_name,is_daily,from,to,depart,stops\n") <
+        0) {
+        fclose(file);
+        railsys_error_set(error, "cannot write routes file");
+        return -1;
+    }
+    for (i = 0; i < state->routes.length; ++i) {
+        const RouteDef *r = &state->routes.data[i];
+        int k;
+
+        if (fprintf(file, "%s,%s,%d,%s,%s,%s,", r->id, r->name,
+                    r->is_daily, r->from, r->to, r->depart) < 0) {
+            fclose(file);
+            railsys_error_set(error, "cannot write routes file");
+            return -1;
+        }
+        for (k = 0; k < r->stop_count; ++k) {
+            if (fprintf(file, "%s%s", k == 0 ? "" : "|",
+                        r->stops[k]) < 0) {
+                fclose(file);
+                railsys_error_set(error, "cannot write routes file");
+                return -1;
+            }
+        }
+        if (fprintf(file, "\n") < 0) {
+            fclose(file);
+            railsys_error_set(error, "cannot write routes file");
+            return -1;
+        }
+    }
+    if (fclose(file) != 0) {
+        railsys_error_set(error, "cannot save routes file");
         return -1;
     }
     return 0;

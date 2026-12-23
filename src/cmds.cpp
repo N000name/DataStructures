@@ -582,3 +582,225 @@ int cmd_seat_list(RailsysState *state, int argc, char **argv)
     seat_print(&coach->seats);
     return 0;
 }
+
+// 处理 train seed：从全部模板开行当天车次。
+int cmd_train_seed(RailsysState *state, int argc, char **argv)
+{
+    RailsysError error;
+    int created = 0;
+    int skipped = 0;
+
+    (void)argv;
+    if (argc != 0) {
+        fprintf(stderr, "error: usage: railsys train seed\n");
+        return 2;
+    }
+    if (service_create_all_trains(state, &created, &skipped,
+                                  &error) != 0) {
+        fprintf(stderr, "error: %s\n", error.message);
+        return 1;
+    }
+    printf("created\t%d\nskipped\t%d\n", created, skipped);
+    return 0;
+}
+
+// 处理 train route：显示指定车次的经停路线。
+int cmd_train_route(RailsysState *state, int argc, char **argv)
+{
+    const char *id = nullptr;
+    Train *train;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) {
+            id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (id == nullptr || argc != 2) {
+        fprintf(stderr, "error: usage: railsys train route --id <id>\n");
+        return 2;
+    }
+    train = seqlist_find_by_id(&state->trains, id);
+    if (train == nullptr) {
+        fprintf(stderr, "error: train not found: %s\n", id);
+        return 1;
+    }
+    for (i = 0; i < train->stop_count; ++i) {
+        printf("%s\t%d\t%s\t%s\t%s\n", train->id, i + 1,
+               train->stop_station[i], train->stop_arrive[i],
+               train->stop_depart[i]);
+    }
+    return 0;
+}
+
+
+// 处理 ticket buy：按区间购票，未指定车次时自动选择最早可售车次。
+int cmd_ticket_buy(RailsysState *state, int argc, char **argv)
+{
+    const char *from = nullptr;
+    const char *to = nullptr;
+    const char *name = nullptr;
+    const char *id_number = nullptr;
+    const char *phone = nullptr;
+    const char *email = nullptr;
+    const char *type = nullptr;
+    const char *train_id = nullptr;
+    RailsysError error;
+    char coach[16];
+    char seat[8];
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--from") == 0) {
+            from = argv[i + 1];
+        } else if (strcmp(argv[i], "--to") == 0) {
+            to = argv[i + 1];
+        } else if (strcmp(argv[i], "--name") == 0) {
+            name = argv[i + 1];
+        } else if (strcmp(argv[i], "--id") == 0) {
+            id_number = argv[i + 1];
+        } else if (strcmp(argv[i], "--phone") == 0) {
+            phone = argv[i + 1];
+        } else if (strcmp(argv[i], "--email") == 0) {
+            email = argv[i + 1];
+        } else if (strcmp(argv[i], "--type") == 0) {
+            type = argv[i + 1];
+        } else if (strcmp(argv[i], "--train") == 0) {
+            train_id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (from == nullptr || to == nullptr || name == nullptr ||
+        id_number == nullptr ||
+        (phone == nullptr && email == nullptr)) {
+        fprintf(stderr,
+                "error: usage: railsys ticket buy --from <station> "
+                "--to <station> --name <name> --id <id_number> "
+                "[--phone <phone>] [--email <email>] "
+                "[--type <type_id>] [--train <train_id>]\n");
+        return 2;
+    }
+    if (train_id != nullptr) {
+        if (service_passenger_purchase(state, train_id, type, from, to,
+                                       name, id_number, phone, email,
+                                       coach, sizeof(coach), seat,
+                                       sizeof(seat), &error) != 0) {
+            fprintf(stderr, "error: %s\n", error.message);
+            return 1;
+        }
+        printf("%s\t%s\t%s\t%s\t%s\n", train_id, from, to, coach, seat);
+        return 0;
+    }
+    {
+        int best = -1;
+
+        for (i = 0; i < state->trains.length; ++i) {
+            const Train *t = &state->trains.data[i];
+            int fi;
+            int ti;
+
+            if (t->stop_count > 0) {
+                fi = -1;
+                ti = -1;
+                for (int k = 0; k < t->stop_count; ++k) {
+                    if (strcmp(t->stop_station[k], from) == 0) {
+                        fi = k;
+                    }
+                    if (strcmp(t->stop_station[k], to) == 0) {
+                        ti = k;
+                    }
+                }
+                if (fi < 0 || ti < 0 || fi >= ti) {
+                    continue;
+                }
+            } else if (strcmp(t->from, from) != 0 ||
+                       strcmp(t->to, to) != 0) {
+                continue;
+            }
+            if (best < 0 || strcmp(t->depart,
+                                   state->trains.data[best].depart) < 0) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            fprintf(stderr, "error: no train available: %s -> %s\n",
+                    from, to);
+            return 1;
+        }
+        if (service_passenger_purchase(
+                state, state->trains.data[best].id, type, from, to,
+                name, id_number, phone, email, coach, sizeof(coach),
+                seat, sizeof(seat), &error) != 0) {
+            fprintf(stderr, "error: %s\n", error.message);
+            return 1;
+        }
+        printf("%s\t%s\t%s\t%s\t%s\n",
+               state->trains.data[best].id, from, to, coach, seat);
+    }
+    return 0;
+}
+
+
+// 处理 ticket transfer：查询中转优选方案。
+int cmd_ticket_transfer(RailsysState *state, int argc, char **argv)
+{
+    const char *from = nullptr;
+    const char *to = nullptr;
+    int sort_mode = 0;
+    RailsysError error;
+    TransferPlan plans[MAX_TRANSFER_PLANS];
+    int count = 0;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--from") == 0) {
+            from = argv[i + 1];
+        } else if (strcmp(argv[i], "--to") == 0) {
+            to = argv[i + 1];
+        } else if (strcmp(argv[i], "--sort") == 0) {
+            sort_mode = atoi(argv[i + 1]);
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (from == nullptr || to == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys ticket transfer --from <station> "
+                "--to <station> [--sort 0..3]\n");
+        return 2;
+    }
+    if (sort_mode < 0 || sort_mode > 3) {
+        fprintf(stderr, "error: invalid sort mode: %d\n", sort_mode);
+        return 2;
+    }
+    if (service_find_transfer_plans(state, from, to, sort_mode, plans,
+                                    MAX_TRANSFER_PLANS, &count,
+                                    &error) != 0) {
+        fprintf(stderr, "error: %s\n", error.message);
+        return 1;
+    }
+    for (i = 0; i < count; ++i) {
+        const TransferPlan *p = &plans[i];
+
+        printf("%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n",
+               p->train1, p->from, p->dep1, p->arr1, p->transfer,
+               p->wait_minutes, p->train2, p->dep2, p->arr2,
+               p->duration_minutes, p->detour_km, p->free_seats1,
+               p->free_seats2);
+    }
+    return 0;
+}

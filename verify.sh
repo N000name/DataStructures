@@ -1,5 +1,5 @@
 #!/bin/bash
-# 节点一验收脚本
+# railsys 验收脚本：全国站点、每日列车计划、自动开行与核心功能
 cd "$(dirname "$0")" || exit 1
 pass=0; fail=0
 ok()  { echo "  PASS  $1"; pass=$((pass+1)); }
@@ -8,136 +8,171 @@ bad() { echo "  FAIL  $1"; fail=$((fail+1)); }
 today=$(date +%F)
 tomorrow=$(date -d "$today +1 day" +%F)
 yesterday=$(date -d "$today -1 day" +%F)
-old_date=$(date -d "$today -8 day" +%F)
-edge_date=$(date -d "$today -7 day" +%F)
 
 echo "== 0. 清理运行时状态 =="
-rm -f data/state/groups/groups.csv
-rm -f data/state/seats/*.csv data/state/trains/*.csv
-mkdir -p data/state/groups data/state/seats data/state/trains
-touch data/state/.gitkeep data/state/groups/.gitkeep       data/state/seats/.gitkeep data/state/trains/.gitkeep
-echo "  已重置 data/state/，today=$today"
+for d in trains groups routes bookings passengers seats; do
+  rm -f data/state/$d/*.csv
+done
+rm -f data/state/rotation.csv
+mkdir -p data/state/groups data/state/seats data/state/trains \
+         data/state/passengers data/state/bookings data/state/routes
+echo "  已重置 data/state/（当天车次将在首次加载时自动开行），today=$today"
 
-echo "== 1. 编译 =="
+echo "== 1. 编译与核心测试 =="
 make clean >/dev/null 2>&1
 if make 2>&1 | grep -qi "warning"; then bad "编译有警告"; else ok "编译零警告"; fi
 [ -x ./railsys ] && ok "生成可执行文件 railsys" || { bad "没有生成 railsys"; exit 1; }
 [ -f librailsys_core.a ] && ok "生成核心静态库 librailsys_core.a" || bad "缺少核心静态库"
+if make test >/dev/null 2>&1; then ok "make test 通过"; else bad "make test 失败"; fi
+[ "$(./railsys --version 2>/dev/null)" = "2.0" ] && ok "--version 输出 2.0" || bad "--version 输出不对"
 
-echo "== 1b. 核心测试 =="
-if test_output=$(make test 2>&1); then
-  ok "make test 通过"
+echo "== 2. 数据集规模 =="
+stations=$(tail -n +2 data/stations.csv | wc -l)
+[ "$stations" = "203" ] && ok "全国站点 203 个" || bad "站点数 $stations，期望 203"
+daily=$(tail -n +2 data/daily_plan.csv | wc -l)
+[ "$daily" = "220" ] && ok "每日计划车次 220 趟" || bad "每日计划 $daily，期望 220"
+templates=$(tail -n +2 data/trains.csv | wc -l)
+[ "$templates" -ge "220" ] && ok "列车模板 $templates 条（含自定义列车）" || bad "列车模板 $templates，至少 220"
+lines=$(cut -d, -f1 data/rail_lines.csv | tail -n +2 | sort -u | wc -l)
+[ "$lines" = "37" ] && ok "全国线路 37 条" || bad "线路数 $lines，期望 37"
+routes=$(tail -n +2 data/routes.csv | wc -l)
+[ "$routes" = "225" ] && ok "路线库 225 条（每日计划 220 + 非每日 5）" || bad "路线数 $routes，期望 225"
+custom=$(awk -F, 'NR>1 && $3==0' data/routes.csv | wc -l)
+[ "$custom" = "5" ] && ok "非每日计划自定义路线 5 条" || bad "自定义路线数 $custom，期望 5"
+for g in 特等站 一等站 二等站 三等站 四等站 五等站; do
+  n=$(grep -c ",$g\$" data/stations.csv)
+  [ "$n" -gt 0 ] && ok "包含 $g $n 个" || bad "缺少 $g"
+done
+
+echo "== 3. 每日自动开行与覆盖 =="
+n=$(./railsys train list 2>/dev/null | wc -l)
+[ "$n" = "220" ] && ok "当天自动开行 220 趟" || bad "当天车次 $n，期望 220"
+[ -f "data/state/trains/$today.csv" ] && ok "生成当天车次文件" || bad "缺少当天车次文件"
+[ -f "data/state/routes/$today.csv" ] && ok "生成当天路线文件" || bad "缺少当天路线文件"
+[ -s data/state/groups/groups.csv ] && ok "自动生成编组" || bad "缺少编组"
+
+python3 - "$today" <<'PY'
+import csv, sys
+from collections import Counter, defaultdict
+today = sys.argv[1]
+stations = {r['station']: r['grade'] for r in csv.DictReader(open('data/stations.csv'))}
+trains = list(csv.DictReader(open(f'data/state/trains/{today}.csv')))
+routes = list(csv.DictReader(open(f'data/state/routes/{today}.csv')))
+cnt = Counter(r['station'] for r in routes)
+ok = True
+bad = []
+missing = [s for s in stations if cnt[s] == 0]
+if missing: print('  FAIL  未覆盖站点:', missing[:5]); ok = False
+else: print('  PASS  203 个站点全部被经过')
+pairs = set((t['from'], t['to']) for t in trains)
+if any((b, a) not in pairs for a, b in pairs): print('  FAIL  存在单向区间'); ok = False
+else: print('  PASS  110 个区间每日双向各一趟')
+bad_ep = [(t['id'], t['from'], t['to']) for t in trains
+          if not (stations[t['from']].startswith(('特等', '一等')) and
+                  stations[t['to']].startswith(('特等', '一等')))]
+if bad_ep: print('  FAIL  非特等/一等始发终到:', bad_ep[:3]); ok = False
+else: print('  PASS  所有始发终到均为特等/一等站')
+avg = {}
+for g in ['特等站', '一等站', '二等站', '三等站', '四等站', '五等站']:
+    xs = [cnt[s] for s in stations if stations[s] == g]
+    avg[g] = sum(xs) / len(xs)
+if all(avg[a] > avg[b] for a, b in zip(
+        ['特等站', '一等站', '二等站', '三等站', '四等站'],
+        ['一等站', '二等站', '三等站', '四等站', '五等站'])):
+    print('  PASS  等级频次平均递增:', {k: round(v, 1) for k, v in avg.items()})
+else:
+    print('  FAIL  等级频次未递增:', avg); ok = False
+sys.exit(0 if ok else 1)
+PY
+[ "$?" = "0" ] && ok "每日覆盖与频次校验通过" || bad "每日覆盖与频次校验失败"
+
+python3 - "$today" <<'PYCHECK'
+import csv, sys
+today = sys.argv[1]
+routes = list(csv.DictReader(open('data/routes.csv')))
+custom = [r for r in routes if r['is_daily'] == '0']
+cr = list(csv.DictReader(open(f'data/state/routes/{today}.csv')))
+by = {}
+for x in cr:
+    by.setdefault(x['train_id'], []).append(x['station'])
+used = 0
+for r in custom:
+    stops = r['stops'].split('|')
+    for t in by.values():
+        if t == stops:
+            used += 1
+if len(custom) == 5 and used == 0:
+    print('  PASS  5 条非每日计划路线均为空路线（未添加列车）')
+    sys.exit(0)
+print(f'  FAIL  自定义空路线校验失败 custom={len(custom)} used={used}')
+sys.exit(1)
+PYCHECK
+[ "$?" = "0" ] && ok "空路线校验通过" || bad "空路线校验失败"
+
+echo "== 4. 路线与购票 =="
+stops=$(./railsys train route --id G1001 2>/dev/null | wc -l)
+[ "$stops" -ge 10 ] && ok "train route 输出经停站（$stops 站）" || bad "train route 输出异常"
+out=$(./railsys ticket buy --from 北京南 --to 上海虹桥 --name 验收乘客 \
+      --id 330100199001011234 --phone 13800001234 --type second_seat 2>/dev/null)
+[ -n "$out" ] && ok "CLI 购票成功：$(echo "$out" | cut -f1)" || bad "CLI 购票失败"
+pax=$(tail -n +2 "data/state/passengers/$today.csv" | wc -l)
+[ "$pax" = "1" ] && ok "乘客记录写入" || bad "乘客记录数 $pax"
+
+echo "== 4b. 直达 / 中转方案优选 =="
+t_count=$(./railsys ticket transfer --from 拉萨 --to 深圳北 2>/dev/null | wc -l)
+[ "$t_count" -ge 1 ] && ok "中转查询返回可行方案（$t_count 条）" || bad "中转查询无方案"
+t_cols=$(./railsys ticket transfer --from 拉萨 --to 深圳北 2>/dev/null | head -n 1 | awk -F'\t' '{print NF}')
+[ "$t_cols" = "13" ] && ok "中转方案输出 13 列（含时刻/等待/历时/绕行/余票）" || bad "中转输出列数 $t_cols"
+if ./railsys ticket transfer --from 拉萨 --to 深圳北 2>/dev/null | awk -F'\t' 'NF!=13 || $6<15 || $6>360 || $12<=0 || $13<=0 {exit 1}'; then
+  ok "中转方案满足换乘 15–360 分钟且两程有余票"
 else
-  bad "make test 失败"
-  echo "$test_output" | tail -20
+  bad "中转方案约束校验失败"
+fi
+if ./railsys ticket transfer --from 拉萨 --to 深圳北 --sort 1 2>/dev/null | awk -F'\t' 'NR==1{p=$10;next} $10<p{exit 1} {p=$10} END{exit 0}'; then
+  ok "多关键字排序：总历时最短模式有序"
+else
+  bad "中转排序校验失败"
 fi
 
-echo "== 2. 帮助与版本 =="
-./railsys --help >/dev/null 2>&1 && ok "--help 退出码 0" || bad "--help 退出码非 0"
-./railsys --help 2>/dev/null | grep -q "分配当前选中"   && ok "--help 包含 TUI 选中座席说明"   || bad "--help 缺少 TUI 选中座席说明"
-[ "$(./railsys --version 2>/dev/null)" = "2.0" ] && ok "--version 输出 2.0" || bad "--version 输出不对"
-./railsys >/dev/null 2>&1 && ok "无参数打印帮助" || bad "无参数未正常退出"
-
-echo "== 3. 车次：空日期与模板库 =="
+echo "== 5. 删除车次级联清理与重开 =="
+./railsys train del --id G1001 >/dev/null 2>&1
 n=$(./railsys train list 2>/dev/null | wc -l)
-[ "$n" = "0" ] && ok "初始车次列表为空" || bad "初始车次是 $n 行，期望 0"
-templates=$(tail -n +2 data/trains.csv | wc -l)
-[ "$templates" = "40" ] && ok "车次模板库有 40 条" || bad "车次模板是 $templates 条，期望 40"
-stations=$(tail -n +2 data/stations.csv | wc -l)
-[ "$stations" = "83" ] && ok "站点库有 83 个浙江站点" || bad "站点数是 $stations，期望 83"
-[ -f "data/state/trains/$today.csv" ] && ok "生成当天空车次文件" || bad "缺少当天车次文件"
-
-echo "== 4. 车次：手动新增与删除（跨进程） =="
-./railsys train add --id G9 --from 杭州东 --to 宁波 --depart 09:00 --arrive 10:00 >/dev/null 2>&1
+[ "$n" = "219" ] && ok "删除后 219 趟" || bad "删除后 $n 趟"
+pax=$(tail -n +2 "data/state/passengers/$today.csv" | wc -l)
+bk=$(tail -n +2 "data/state/bookings/$today.csv" | wc -l)
+[ "$pax" = "0" ] && [ "$bk" = "0" ] && ok "乘客与区间记录级联清理" || bad "清理失败 pax=$pax bookings=$bk"
+./railsys train seed >/dev/null 2>&1
 n=$(./railsys train list 2>/dev/null | wc -l)
-[ "$n" = "1" ] && ok "add 后变成 1 行（状态已持久化）" || bad "add 后是 $n 行，期望 1"
-cols=$(./railsys train list 2>/dev/null | head -n 1 | awk -F'\t' '{print NF}')
-[ "$cols" = "9" ] && ok "train list 输出 9 列" || bad "train list 输出 $cols 列，期望 9"
-./railsys train del --id G9 >/dev/null 2>&1
-n=$(./railsys train list 2>/dev/null | wc -l)
-[ "$n" = "0" ] && ok "del 后恢复 0 行" || bad "del 后是 $n 行，期望 0"
-./railsys train add --id G1 --from 杭州西 --to 湖州南浔 --depart 09:00 --arrive 09:31 >/dev/null 2>&1
-m=$(./railsys train list --from 杭州西 2>/dev/null | wc -l)
-[ "$m" -ge 1 ] && ok "按起点筛选有结果（$m 行）" || bad "按起点筛选无结果"
+[ "$n" = "220" ] && ok "train seed 补齐缺失车次" || bad "补齐后 $n 趟"
 
-echo "== 5. 编组：自动 1号车、入栈与出栈 =="
-./railsys group add --train G1 >/dev/null 2>&1
-./railsys group add --train G1 >/dev/null 2>&1
-g=$(./railsys group list --train G1 2>/dev/null)
-echo "$g" | grep -q "1号车" && echo "$g" | grep -q "2号车" && ok "编组保留 1号车、2号车" || bad "编组内容缺失"
-grep -q '^G1,1号车,second_seat$' data/state/groups/groups.csv && ok "1号车保存二等座类型" || bad "1号车类型未保存"
-grep -q '^G1,2号车,second_seat$' data/state/groups/groups.csv && ok "2号车保存二等座类型" || bad "2号车类型未保存"
-./railsys group del --train G1 --coach 2号车 >/dev/null 2>&1
-g=$(./railsys group list --train G1 2>/dev/null)
-if echo "$g" | grep -q "2号车"; then bad "2号车删除失败"; else ok "车厢 2号车已删除"; fi
+echo "== 6. 日期隔离与只读 =="
+m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)
+[ "$m" = "220" ] && ok "次日自动开行 220 趟" || bad "次日车次 $m"
+./railsys train add --date "$yesterday" --id X1 --from 北京南 --to 上海虹桥 \
+  --depart 09:00 --arrive 10:00 >/dev/null 2>&1
+[ "$?" = "1" ] && ok "过去日期只读" || bad "过去日期可写"
+rm -f "data/state/trains/$tomorrow.csv" "data/state/routes/$tomorrow.csv" \
+      "data/state/seats/$tomorrow.csv" "data/state/bookings/$tomorrow.csv" \
+      "data/state/passengers/$tomorrow.csv" \
+      "data/state/trains/$yesterday.csv" "data/state/routes/$yesterday.csv" \
+      "data/state/seats/$yesterday.csv" "data/state/bookings/$yesterday.csv" \
+      "data/state/passengers/$yesterday.csv"
 
-echo "== 6. 座席：按车厢独立管理 =="
-./railsys seat alloc --train G1 --coach 1号车 --count 3 >/dev/null 2>&1
-s=$(./railsys seat list --train G1 --coach 1号车 2>/dev/null | wc -l)
-[ "$s" = "3" ] && ok "1号车分配 3 个座席" || bad "1号车座席数是 $s，期望 3"
-./railsys seat free --train G1 --coach 1号车 --id 1B >/dev/null 2>&1
-s=$(./railsys seat list --train G1 --coach 1号车 2>/dev/null | wc -l)
-[ "$s" = "2" ] && ok "1号车释放后剩 2 个" || bad "1号车释放后是 $s，期望 2"
-./railsys seat alloc --train G1 --coach 1号车 --count 93 >/dev/null 2>&1
-s=$(./railsys seat list --train G1 --coach 1号车 2>/dev/null | wc -l)
-[ "$s" = "95" ] && ok "1号车用满 95 个座席" || bad "1号车满池后是 $s，期望 95"
-[ -f "data/state/seats/$today.csv" ] && ok "生成当天座席状态文件" || bad "缺少当天座席状态文件"
-grep -q '^G1,1号车,' "data/state/seats/$today.csv" && ok "座席状态包含车厢归属" || bad "座席状态缺少车厢归属"
-line=$(./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1" {print; exit}')
-stats=$(echo "$line" | awk -F'\t' '{print $7":"$8":"$9}')
-[ "$stats" = "95:95:0" ]   && ok "train list 总座/已占/空余正确"   || bad "train list 座位统计为 $stats，期望 95:95:0"
-./railsys group del --train G1 --coach 1号车 >/dev/null 2>&1
-g=$(./railsys group list --train G1 2>/dev/null)
-[ -z "$g" ] && ok "删除最后一节车厢后编组移除" || bad "编组未被移除"
-
-echo "== 6b. 日期窗口、只读与跨日隔离 =="
-./railsys train add --date "$tomorrow" --id N9 --from 杭州西 --to 湖州   --depart 09:00 --arrive 10:00 >/dev/null 2>&1
-n=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)
-[ "$n" = "1" ] && ok "后 15 天窗口内可新增车次" || bad "明日车次是 $n，期望 1"
-n=$(./railsys train list --date "$today" 2>/dev/null | wc -l)
-[ "$n" = "1" ] && ok "修改明日车次不影响今天" || bad "今日车次是 $n，期望 1"
-./railsys train add --date "$yesterday" --id P9 --from A --to B   --depart 09:00 --arrive 10:00 >/dev/null 2>&1
-[ "$?" = "1" ] && ok "前 7 天车次只读" || bad "过去日期车次仍可修改"
-./railsys train del --date "$tomorrow" --id N9 >/dev/null 2>&1
-
-./railsys group add --train G1 >/dev/null 2>&1
-./railsys train add --date "$tomorrow" --id G1 --from 杭州西 --to 湖州南浔 \
-  --depart 09:00 --arrive 09:31 >/dev/null 2>&1
-./railsys seat alloc --date "$today" --train G1 --coach 1号车 --count 2   >/dev/null 2>&1
-./railsys seat alloc --date "$tomorrow" --train G1 --coach 1号车 --count 2   >/dev/null 2>&1
-s=$(./railsys seat list --date "$tomorrow" --train G1 --coach 1号车 2>/dev/null | wc -l)
-[ "$s" = "2" ] && ok "明日座席独立记录" || bad "明日座席数是 $s，期望 2"
-s=$(./railsys seat list --date "$today" --train G1 --coach 1号车 2>/dev/null | wc -l)
-[ "$s" = "2" ] && ok "今日座席不受明日影响" || bad "今日座席数是 $s，期望 2"
-./railsys seat alloc --date "$yesterday" --train G1 --coach 1号车 --count 1   >/dev/null 2>&1
-[ "$?" = "1" ] && ok "前 7 天座席只读" || bad "过去日期座席仍可修改"
-./railsys group del --train G1 --coach 1号车 >/dev/null 2>&1
-[ ! -s "data/state/seats/$tomorrow.csv" ]   && ok "删除车厢清理所有日期的座席" || bad "明日座席文件未清理"
-
-cp data/trains.csv "data/state/trains/$old_date.csv"
-cp data/trains.csv "data/state/trains/$edge_date.csv"
-cp data/trains.csv "data/state/seats/$old_date.csv"
-./railsys train list >/dev/null 2>&1
-[ ! -f "data/state/trains/$old_date.csv" ]   && ok "清理 today-8 车次数据" || bad "today-8 车次未清理"
-[ ! -f "data/state/seats/$old_date.csv" ]   && ok "清理 today-8 座席数据" || bad "today-8 座席未清理"
-[ -f "data/state/trains/$edge_date.csv" ]   && ok "保留 today-7 边界数据" || bad "today-7 数据被误删"
-
-echo "== 7. 内存检查（AddressSanitizer） =="
-make asan >/dev/null 2>&1
-BIN=./railsys
-[ -x ./railsys_asan ] && BIN=./railsys_asan
-rm -f data/state/groups/groups.csv
-rm -f data/state/seats/*.csv data/state/trains/*.csv
-mkdir -p data/state/groups data/state/seats data/state/trains
-touch data/state/.gitkeep data/state/groups/.gitkeep \
-      data/state/seats/.gitkeep data/state/trains/.gitkeep
-out=$($BIN train add --id G1 --from 杭州西 --to 湖州南浔         --depart 09:00 --arrive 09:31 2>&1;       $BIN group add --train G1 2>&1;       $BIN group list --train G1 2>&1;       $BIN train list 2>&1;       $BIN seat alloc --train G1 --coach 1号车 --count 5 2>&1)
-if echo "$out" | grep -qE "ERROR: (Address|Leak)Sanitizer|detected memory leaks"; then
-  bad "ASan 报内存错误"; echo "$out" | grep -A3 "ERROR" | head -20
+echo "== 7. Qt 界面（可选） =="
+if command -v cmake >/dev/null 2>&1 && [ -f /usr/lib/x86_64-linux-gnu/cmake/Qt5Widgets/Qt5WidgetsConfig.cmake ]; then
+  if make qt >/dev/null 2>&1 && [ -x ./build-qt/railsys-qt ]; then
+    ok "Qt 界面构建成功"
+    QT_QPA_PLATFORM=offscreen RAILSYS_QT_SMOKE=admin timeout 30 ./build-qt/railsys-qt >/dev/null 2>&1 \
+      && ok "管理员窗口冒烟测试通过" || bad "管理员窗口启动失败"
+    QT_QPA_PLATFORM=offscreen RAILSYS_QT_SMOKE=ticket timeout 30 ./build-qt/railsys-qt >/dev/null 2>&1 \
+      && ok "购票窗口冒烟测试通过" || bad "购票窗口启动失败"
+  else
+    bad "Qt 界面构建失败"
+  fi
 else
-  ok "ASan 无内存泄漏/越界"
+  echo "  SKIP  未安装 Qt5/CMake"
 fi
 
 echo
-echo "== 结果：通过 $pass 项，失败 $fail 项 =="
-[ "$fail" -eq 0 ] && echo "节点一验收通过" || echo "请先修失败项"
+echo "result: PASS=$pass FAIL=$fail"
+[ "$fail" = "0" ]

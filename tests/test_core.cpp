@@ -365,7 +365,7 @@ static void test_services_and_persistence(void)
     strcpy(train.from, "杭州西");
     strcpy(train.to, "湖州南浔");
     strcpy(train.depart, "09:00");
-    strcpy(train.arrive, "09:31");
+    strcpy(train.arrive, "09:00");
     CHECK(service_train_add(&first, &train, &error) == 0);
     CHECK(first.trains.length == 1);
     CHECK(service_train_add(&first, &train, &error) == -1);
@@ -425,6 +425,35 @@ static void test_services_and_persistence(void)
     CHECK(service_seat_free(&second, "G1", "1号车", "2A", &error) == 0);
     CHECK(count_used_seats(&group_find_coach(group, "1号车")->seats) == 2);
 
+    {
+        int pax_before = second.passengers.length;
+        char coach_out[16];
+        char seat_out[8];
+
+        CHECK(service_seat_available_for_segment(
+                  &second, seqlist_find_by_id(&second.trains, "G1"),
+                  group_find_coach(group, "2号车"), "1B", "杭州西",
+                  "湖州南浔") == 1);
+        CHECK(service_passenger_purchase_seat(
+                  &second, "G1", "second_seat", "杭州西", "湖州南浔",
+                  "测试乘客", "330100199001011234", "13800001234",
+                  nullptr, "2号车", "1B", coach_out, sizeof(coach_out),
+                  seat_out, sizeof(seat_out), &error) == 0);
+        CHECK(strcmp(coach_out, "2号车") == 0);
+        CHECK(strcmp(seat_out, "1B") == 0);
+        CHECK(second.passengers.length == pax_before + 1);
+        CHECK(service_passenger_purchase_seat(
+                  &second, "G1", "second_seat", "杭州西", "湖州南浔",
+                  "测试乘客2", "330100199001011235", "13800001235",
+                  nullptr, "2号车", "1B", coach_out, sizeof(coach_out),
+                  seat_out, sizeof(seat_out), &error) == -1);
+        CHECK(strstr(error.message, "unavailable") != nullptr);
+        CHECK(service_seat_available_for_segment(
+                  &second, seqlist_find_by_id(&second.trains, "G1"),
+                  group_find_coach(group, "2号车"), "1B", "杭州西",
+                  "湖州南浔") == 0);
+    }
+
     CHECK(railsys_state_switch_date(&second, tomorrow, &error) == 0);
     CHECK(second.templates.length == 1);
     CHECK(second.trains.length == 0);
@@ -442,7 +471,7 @@ static void test_services_and_persistence(void)
     strcpy(train.from, "杭州西");
     strcpy(train.to, "湖州南浔");
     strcpy(train.depart, "09:00");
-    strcpy(train.arrive, "09:31");
+    strcpy(train.arrive, "09:00");
     CHECK(service_train_add(&second, &train, &error) == 0);
     CHECK(service_seat_alloc(&second, "G1", "1号车", 2, ids, SEAT_TOTAL,
                              &allocated, &error) == 0);
@@ -490,8 +519,9 @@ static void test_services_and_persistence(void)
 
     CHECK(service_group_create(&second, "G1", "second_seat", &error) == -1);
     CHECK(error.message[0] != '\0');
-    CHECK(service_group_create(&second, "NO", "second_seat", &error) == -1);
-    CHECK(strstr(error.message, "not created") != nullptr);
+    CHECK(service_group_create(&second, "NO", "second_seat", &error) == 0);
+    CHECK(service_group_del_coach(&second, "NO", "1号车", &error) == 0);
+    CHECK(group_find(second.groups, second.group_count, "NO") == nullptr);
     CHECK(service_seat_alloc(&second, "NO", "1号车", 1, ids, SEAT_TOTAL,
                              &allocated, &error) == -1);
     CHECK(error.message[0] != '\0');
