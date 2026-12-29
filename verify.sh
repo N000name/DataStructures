@@ -183,6 +183,52 @@ fi
   && ok "行程恢复为原始 G1001 北京南→上海虹桥 06:00" || bad "恢复原始行程失败"
 ./railsys group del --train G9501 --coach 1号车 >/dev/null 2>&1 || true
 
+echo "== 5c. KMP 站点搜索与车次索引 =="
+out=$(./railsys search station --keyword 北京 2>/dev/null)
+echo "$out" | grep -q '^station	北京	北京南	特等站$' \
+  && ok "KMP 中文关键词搜索命中北京南" || bad "KMP 搜索北京南失败"
+echo "$out" | grep -q '^station	北京	北京西	特等站$' \
+  && ok "KMP 中文关键词搜索命中北京西" || bad "KMP 搜索北京西失败"
+if echo "$out" | awk -F'\t' 'NF!=4 || $1!="station" {exit 1}'; then
+  ok "站名搜索输出 4 列（station/city/station/grade）"
+else
+  bad "站名搜索输出格式错误"
+fi
+empty=$(./railsys search station --keyword 不存在的站名 2>/dev/null | wc -l)
+[ "$empty" = "0" ] && ok "KMP 未命中关键词返回空结果" || bad "未命中搜索输出 $empty 行"
+line=$(./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1001"{print $1"\t"$2"\t"$3"\t"$4"\t"$5}' | head -n 1)
+[ -n "$line" ] && ok "找到真实车次用于索引查询：G1001" || bad "找不到真实车次 G1001"
+for idx_type in bst hash btree; do
+  out=$(./railsys index query --type "$idx_type" --id G1001 2>/dev/null)
+  expected=$(printf 'index\t%s\t%s' "$idx_type" "$line")
+  [ "$out" = "$expected" ] \
+    && ok "index query $idx_type 命中 G1001" \
+    || bad "index query $idx_type 输出错误：$out"
+done
+if ./railsys index query --type bst --id NO_SUCH_TRAIN >/dev/null 2>&1; then
+  bad "索引查询未知车次未返回非 0"
+else
+  ok "索引查询未知车次返回非 0"
+fi
+if ./railsys index query --type invalid --id G1001 >/dev/null 2>&1; then
+  bad "非法索引类型未返回非 0"
+else
+  ok "非法索引类型返回非 0"
+fi
+bench=$(./railsys index bench --queries 100000 2>/dev/null)
+header=$(echo "$bench" | head -n 1)
+[ "$header" = "$(printf 'type\tbuild_ms\tquery_ms\tfound')" ] \
+  && ok "index bench 表头格式正确" || bad "index bench 表头错误：$header"
+lines=$(echo "$bench" | tail -n +2 | wc -l)
+[ "$lines" = "3" ] && ok "index bench 输出 bst/hash/btree 三行" || bad "index bench 行数 $lines"
+for idx_type in bst hash btree; do
+  if echo "$bench" | awk -F'\t' -v t="$idx_type" 'NR>1 && $1==t && NF==4 && $2 ~ /^[0-9]+(\.[0-9]+)?$/ && $3 ~ /^[0-9]+(\.[0-9]+)?$/ && $4==100000 {found=1} END{exit found?0:1}'; then
+    ok "index bench $idx_type 构建/查询数值有效且 found=100000"
+  else
+    bad "index bench $idx_type 结果无效"
+  fi
+done
+
 echo "== 6. 日期隔离与只读 =="
 m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)
 [ "$m" = "220" ] && ok "次日自动开行 220 趟" || bad "次日车次 $m"

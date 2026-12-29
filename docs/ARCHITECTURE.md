@@ -8,8 +8,13 @@
             trains.csv(330列=每日计划220×1.5) / coach_types.csv / formation_templates.csv
   运行状态：state/{trains,routes,groups,seats,bookings,passengers}/...
         │
-核心层 include/railsys.hpp + src/{loader,seqlist,slist,static_list,date,state,route,services}.cpp
+核心层 include/railsys.hpp + src/{loader,seqlist,slist,static_list,date,state,route,services,kmp,bst,hash,btree,index}.cpp
   手工数据结构（顺序表、单链表、静态链表、栈）
+  kmp       自求 next 数组的中文关键词 KMP 匹配
+  bst       普通二叉搜索树（车次编号）
+  hash      自写 FNV-1a 哈希 + 线性探测开放寻址
+  btree     固定 4 阶 B 树（插入/分裂/查找/销毁）
+  index     当前日期车次的三种索引统一封装（内存，不落盘）
   loader    CSV 装载与保存
   route     线路最短路、车次经停时刻计算、按路线库生成车次
   state     按日期装载/切换状态；无车次时自动开行每日计划
@@ -45,7 +50,8 @@
 1. `railsys_state_load_date` 装载静态数据与指定日期状态；
 2. 若当天没有车次，调用 `service_ensure_daily_trains` 按 `daily_plan.csv` 自动开行 220 趟列车并生成编组；
 3. 所有修改通过 `service_*` 接口完成并立即保存到 `data/state/YYYY-MM-DD` 对应文件；
-4. 前端只读状态或调用服务接口，不直接修改核心结构体。
+4. 前端只读状态或调用服务接口，不直接修改核心结构体；
+5. `index query/bench` 按需从当前日期 `state.trains` 在内存构建 BST/哈希/B 树索引，不新增持久化文件；`search station` 使用 KMP 逐站匹配站名。
 
 ## 核心模块职责
 
@@ -56,7 +62,29 @@
 | `state.cpp` | 日期装载、日期切换、自动开行、按日期隔离 |
 | `services.cpp` | 车次生命周期、每日行程修改（更换现有列车/路线/时间）、编组与座席、购票（自动/指定座位）、候选中转计算与多关键字排序、模板与路线管理、当前站实时计算 |
 | `tui.cpp` | 全屏终端界面（管理员 + 购票） |
-| `cmds.cpp` | CLI 子命令（车次、编组、座席、购票、中转查询） |
+| `kmp.cpp` | KMP 字符串匹配：求 next 数组、中文 UTF-8 关键词站名搜索 |
+| `bst.cpp` | 普通二叉搜索树：按车次编号插入/查找/复制销毁 |
+| `hash.cpp` | 自写 FNV-1a 哈希，开放寻址线性探测，容量 1024，冲突探测 |
+| `btree.cpp` | 固定 4 阶 B 树（最多 3 关键字），预分裂插入、查找与递归释放 |
+| `index.cpp` | 统一索引封装：从当前日期车次列表在内存构建、查询与销毁 |
+| `cmds.cpp` | CLI 子命令（车次、编组、座席、购票、中转、站名搜索、索引查询/基准） |
+
+## 检索结构与复杂度
+
+| 结构 | 设计要点 | 时间复杂度 | 空间 | 适用场景 | 地址 |
+| --- | --- | --- | --- | --- | --- |
+| KMP | 自求 next 数组，匹配时主串指针不回退，按 UTF-8 字节匹配中文 | O(n+m) | O(m) | 站名关键词搜索、文本子串匹配 | `src/kmp.cpp` |
+| 普通 BST | 按编号字典序，不旋转 | 平均 O(log n)，最坏 O(n) | O(n) | 小规模有序集合 | `src/bst.cpp` |
+| 哈希表 | FNV-1a 32 位自写哈希，开放寻址线性探测，容量 1024，装载满返回错误 | 平均 O(1)，最坏 O(n) | O(1024) | 高频精确按编号查询 | `src/hash.cpp` |
+| 4 阶 B 树 | 每节点 1~3 关键字，预分裂满子节点，所有叶子同层 | O(log_4 n) | O(n) | 大规模有序索引、数据库/文件系统式索引 | `src/btree.cpp` |
+| 统一索引 | `TrainIndex` 聚合三种结构，数据源为当前日期车次列表 | 构建 O(n log n)/O(n) | O(n) | CLI 查询一致性与性能对比 | `src/index.cpp` |
+
+CLI：
+- `railsys search station --keyword 北京` → `station\tcity\tstation\tgrade`
+- `railsys index query --type bst|hash|btree --id G1001` → `index\ttype\tid\tfrom\tto\tdepart\tarrive`
+- `railsys index bench --queries 100000` → 表头 `type\tbuild_ms\tquery_ms\tfound` + bst/hash/btree 三行
+
+验证：`tests/test_core.cpp` 覆盖 KMP/BST/哈希/B 树命中、未命中、重复、空指针、非法长度、冲突、表满与销毁边界；`verify.sh` 覆盖站名搜索、三种索引查询一致性与 100000 次基准测试。
 
 ## Qt 图形界面结构
 

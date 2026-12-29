@@ -4,7 +4,8 @@ CXX := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -Werror -Iinclude
 
 CORE_SRCS := src/loader.cpp src/seqlist.cpp src/slist.cpp \
-             src/static_list.cpp src/date.cpp src/state.cpp src/route.cpp src/services.cpp
+             src/static_list.cpp src/date.cpp src/state.cpp src/route.cpp src/services.cpp \
+             src/kmp.cpp src/bst.cpp src/hash.cpp src/btree.cpp src/index.cpp
 APP_SRCS := src/main.cpp src/cmds.cpp src/tui.cpp
 
 CORE_OBJS := $(CORE_SRCS:.cpp=.o)

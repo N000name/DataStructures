@@ -1,5 +1,7 @@
 // src/cmds.cpp - CLI 子命令的参数解析、服务调用与结果输出
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "railsys.hpp"
 
 #include <climits>
@@ -7,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <time.h>
 
 // 将字符串复制到定长字段，超长返回 -1。
 static int copy_field(char *dest, size_t size, const char *src)
@@ -870,6 +873,178 @@ int cmd_train_reassign(RailsysState *state, int argc, char **argv)
             printf("%s\t%s\t%s\t%s\t%s\n", updated->id, updated->from,
                    updated->to, updated->depart, updated->arrive);
         }
+    }
+    return 0;
+}
+
+
+// 单调时钟毫秒数，用于索引性能测试。
+static double monotonic_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+// 处理 search station：用 KMP 在站点名称中搜索关键词。
+int cmd_search_station(RailsysState *state, int argc, char **argv)
+{
+    const char *keyword = nullptr;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--keyword") == 0) {
+            keyword = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (keyword == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys search station --keyword <text>\n");
+        return 2;
+    }
+    for (i = 0; i < state->stations.length; ++i) {
+        const Station *st = &state->stations.data[i];
+
+        if (kmp_search(st->station, keyword) >= 0) {
+            printf("station\t%s\t%s\t%s\n", st->city, st->station,
+                   st->grade);
+        }
+    }
+    return 0;
+}
+
+// 处理 index query：按 bst/hash/btree 查询当前日期车次。
+int cmd_index_query(RailsysState *state, int argc, char **argv)
+{
+    const char *type_name = nullptr;
+    const char *id = nullptr;
+    int type;
+    int i;
+    TrainIndex index;
+    const Train *train;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--type") == 0) {
+            type_name = argv[i + 1];
+        } else if (strcmp(argv[i], "--id") == 0) {
+            id = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (type_name == nullptr || id == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys index query --type bst|hash|btree "
+                "--id <train_id>\n");
+        return 2;
+    }
+    type = index_type_parse(type_name);
+    if (type < 0) {
+        fprintf(stderr, "error: invalid index type: %s\n", type_name);
+        return 2;
+    }
+    train_index_init(&index);
+    if (train_index_build(&index, state) != 0) {
+        train_index_destroy(&index);
+        fprintf(stderr, "error: failed to build %s index\n", type_name);
+        return 1;
+    }
+    train = train_index_query(state, &index, type, id);
+    if (train == nullptr) {
+        train_index_destroy(&index);
+        fprintf(stderr, "error: train not found: %s\n", id);
+        return 1;
+    }
+    printf("index\t%s\t%s\t%s\t%s\t%s\t%s\n", index_type_name(type),
+           train->id, train->from, train->to, train->depart,
+           train->arrive);
+    train_index_destroy(&index);
+    return 0;
+}
+
+// 处理 index bench：同一批车次分别构建三种索引并查询相同次数。
+int cmd_index_bench(RailsysState *state, int argc, char **argv)
+{
+    long long queries = 100000;
+    int i;
+    int type;
+    int train_count = state->trains.length;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--queries") == 0) {
+            char *end = nullptr;
+            long long value = strtoll(argv[i + 1], &end, 10);
+
+            if (end == argv[i + 1] || end == nullptr || *end != '\0' ||
+                value <= 0) {
+                fprintf(stderr, "error: invalid queries: %s\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            queries = value;
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    printf("type\tbuild_ms\tquery_ms\tfound\n");
+    for (type = INDEX_TYPE_BST; type <= INDEX_TYPE_BTREE; ++type) {
+        TrainIndex index;
+        double build_start;
+        double build_end;
+        double query_start;
+        double query_end;
+        long long found = 0;
+        long long q;
+
+        train_index_init(&index);
+        build_start = monotonic_ms();
+        if (train_index_build_type(&index, state, type) != 0) {
+            train_index_destroy(&index);
+            fprintf(stderr, "error: failed to build %s index\n",
+                    index_type_name(type));
+            return 1;
+        }
+        build_end = monotonic_ms();
+        query_start = monotonic_ms();
+        for (q = 0; q < queries; ++q) {
+            const char *qid;
+            int idx = 0;
+
+            if (train_count > 0) {
+                idx = (int)(q % (long long)train_count);
+                qid = state->trains.data[idx].id;
+            } else {
+                qid = "";
+            }
+            if (train_count > 0 &&
+                train_index_find(&index, type, qid) != nullptr) {
+                ++found;
+            }
+        }
+        query_end = monotonic_ms();
+        printf("%s\t%.3f\t%.3f\t%lld\n", index_type_name(type),
+               build_end - build_start, query_end - query_start, found);
+        train_index_destroy(&index);
     }
     return 0;
 }

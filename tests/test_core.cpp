@@ -205,6 +205,228 @@ static void test_seqlist(void)
     CHECK(list.length == MAX_TRAINS);
 }
 
+// 测试 KMP：中文关键词、重叠匹配、空串与空指针边界。
+static void test_kmp(void)
+{
+    CHECK(kmp_search("北京南站", "北京") == 0);
+    CHECK(kmp_search("上海虹桥北京南", "北京") ==
+          (int)strlen("上海虹桥"));
+    CHECK(kmp_search("上海虹桥北京南", "虹桥") ==
+          (int)strlen("上海"));
+    CHECK(kmp_search("上海虹桥北京南", "南") ==
+          (int)strlen("上海虹桥北京"));
+    CHECK(kmp_search("abcabcabd", "abcabd") == 3);
+    CHECK(kmp_search("aaaaab", "aaab") == 2);
+    CHECK(kmp_search("abc", "abc") == 0);
+    CHECK(kmp_search("abc", "bc") == 1);
+    CHECK(kmp_search("abc", "c") == 2);
+    CHECK(kmp_search("abc", "abcd") == -1);
+    CHECK(kmp_search("abc", "d") == -1);
+    CHECK(kmp_search("", "a") == -1);
+    CHECK(kmp_search("abc", "") == 0);
+    CHECK(kmp_search("", "") == 0);
+    CHECK(kmp_search("北京", "上海") == -1);
+    CHECK(kmp_search(nullptr, "a") == -1);
+    CHECK(kmp_search("a", nullptr) == -1);
+}
+
+// 测试普通 BST：命中、未命中、重复、非法参数与销毁。
+static void test_bst(void)
+{
+    BstTree tree;
+    char id[16];
+    int i;
+    int ok = 1;
+
+    bst_init(&tree);
+    CHECK(tree.root == nullptr);
+    CHECK(bst_find(&tree, "G1001") == nullptr);
+    CHECK(bst_insert(nullptr, "G1") == -1);
+    CHECK(bst_insert(&tree, nullptr) == -1);
+    CHECK(bst_insert(&tree, "") == -1);
+    CHECK(bst_insert(&tree, "1234567890123456") == -1);
+    CHECK(bst_insert(&tree, "G1001") == 1);
+    CHECK(bst_insert(&tree, "G0500") == 1);
+    CHECK(bst_insert(&tree, "G2000") == 1);
+    CHECK(bst_insert(&tree, "G1500") == 1);
+    CHECK(bst_insert(&tree, "G1001") == 0);
+    CHECK(bst_find(&tree, "G1001") != nullptr &&
+          strcmp(bst_find(&tree, "G1001"), "G1001") == 0);
+    CHECK(bst_find(&tree, "G1500") != nullptr);
+    CHECK(bst_find(&tree, "G9999") == nullptr);
+    CHECK(bst_find(&tree, nullptr) == nullptr);
+    for (i = 0; i < 50; ++i) {
+        snprintf(id, sizeof(id), "K%04d", i);
+        if (bst_insert(&tree, id) != 1) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    ok = 1;
+    for (i = 0; i < 50; ++i) {
+        const char *found;
+
+        snprintf(id, sizeof(id), "K%04d", i);
+        found = bst_find(&tree, id);
+        if (found == nullptr || strcmp(found, id) != 0) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    CHECK(bst_find(&tree, "K9999") == nullptr);
+    bst_destroy(&tree);
+    CHECK(tree.root == nullptr);
+    CHECK(bst_find(&tree, "G1001") == nullptr);
+    bst_destroy(&tree);
+}
+
+// 测试哈希表：自写哈希冲突处理、命中、未命中、重复、表满与销毁。
+static void test_hash(void)
+{
+    HashTable table;
+    char id[16];
+    int i;
+    int ok = 1;
+
+    hash_table_init(&table);
+    CHECK(hash_table_find(&table, "G0009") == nullptr);
+    CHECK(hash_table_insert(nullptr, "G1") == -1);
+    CHECK(hash_table_insert(&table, nullptr) == -1);
+    CHECK(hash_table_insert(&table, "") == -1);
+    CHECK(hash_table_insert(&table, "1234567890123456") == -1);
+    CHECK(hash_table_find(&table, nullptr) == nullptr);
+    CHECK(hash_table_find(nullptr, "G0009") == nullptr);
+
+    /* G0009 与 G0100 在 FNV-1a mod 1024 下哈希到同一桶（49），验证冲突探测。 */
+    CHECK(hash_table_insert(&table, "G0009") == 1);
+    CHECK(hash_table_insert(&table, "G0100") == 1);
+    CHECK(hash_table_insert(&table, "G0009") == 0);
+    CHECK(hash_table_insert(&table, "G0100") == 0);
+    CHECK(hash_table_find(&table, "G0009") != nullptr &&
+          strcmp(hash_table_find(&table, "G0009"), "G0009") == 0);
+    CHECK(hash_table_find(&table, "G0100") != nullptr &&
+          strcmp(hash_table_find(&table, "G0100"), "G0100") == 0);
+    CHECK(hash_table_find(&table, "G9999") == nullptr);
+
+    for (i = 0; i < 300; ++i) {
+        snprintf(id, sizeof(id), "H%04d", i);
+        if (hash_table_insert(&table, id) != 1) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    ok = 1;
+    for (i = 0; i < 300; ++i) {
+        const char *found;
+
+        snprintf(id, sizeof(id), "H%04d", i);
+        found = hash_table_find(&table, id);
+        if (found == nullptr || strcmp(found, id) != 0) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    CHECK(hash_table_find(&table, "H9999") == nullptr);
+    hash_table_destroy(&table);
+    CHECK(hash_table_find(&table, "G0009") == nullptr);
+
+    /* 表满边界：插入 1024 个元素成功，第 1025 个返回 -1。 */
+    hash_table_init(&table);
+    ok = 1;
+    for (i = 0; i < HASH_TABLE_CAPACITY; ++i) {
+        snprintf(id, sizeof(id), "A%04d", i);
+        if (hash_table_insert(&table, id) != 1) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    CHECK(table.count == HASH_TABLE_CAPACITY);
+    CHECK(hash_table_insert(&table, "B0000") == -1);
+    CHECK(hash_table_find(&table, "A0000") != nullptr);
+    CHECK(hash_table_find(&table, "A1023") != nullptr);
+    CHECK(hash_table_find(&table, "A1024") == nullptr);
+    hash_table_destroy(&table);
+    hash_table_destroy(&table);
+    CHECK(table.count == 0);
+}
+
+// 测试 4 阶 B 树：插入分裂、多层查找命中、未命中、重复、边界与销毁。
+static void test_btree(void)
+{
+    BTree tree;
+    char id[16];
+    int i;
+    int ok = 1;
+
+    btree_init(&tree);
+    CHECK(tree.root == nullptr);
+    CHECK(btree_find(&tree, "G1001") == nullptr);
+    CHECK(btree_insert(nullptr, "G1") == -1);
+    CHECK(btree_insert(&tree, nullptr) == -1);
+    CHECK(btree_insert(&tree, "") == -1);
+    CHECK(btree_insert(&tree, "1234567890123456") == -1);
+    CHECK(btree_insert(&tree, "G1001") == 1);
+    CHECK(btree_insert(&tree, "G1001") == 0);
+    CHECK(btree_find(&tree, "G1001") != nullptr &&
+          strcmp(btree_find(&tree, "G1001"), "G1001") == 0);
+    CHECK(btree_find(&tree, "G9999") == nullptr);
+    CHECK(btree_find(&tree, nullptr) == nullptr);
+
+    /* 降序插入 60 个编号，触发多次节点分裂与树高增长。 */
+    for (i = 0; i < 60; ++i) {
+        snprintf(id, sizeof(id), "K%04d", 59 - i);
+        if (btree_insert(&tree, id) != 1) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    ok = 1;
+    for (i = 0; i < 60; ++i) {
+        const char *found;
+
+        snprintf(id, sizeof(id), "K%04d", i);
+        found = btree_find(&tree, id);
+        if (found == nullptr || strcmp(found, id) != 0) {
+            ok = 0;
+        }
+    }
+    CHECK(ok == 1);
+    CHECK(btree_insert(&tree, "K0030") == 0);
+    CHECK(btree_find(&tree, "K9999") == nullptr);
+    CHECK(btree_insert(&tree, "123456789012345") == 1);
+    CHECK(btree_find(&tree, "123456789012345") != nullptr);
+    btree_destroy(&tree);
+    CHECK(tree.root == nullptr);
+    CHECK(btree_find(&tree, "K0000") == nullptr);
+    btree_destroy(&tree);
+}
+
+// 测试统一索引封装的类型解析与基础容器初始化/销毁。
+static void test_index_wrapper(void)
+{
+    TrainIndex index;
+    HashTable table;
+
+    CHECK(index_type_parse("bst") == INDEX_TYPE_BST);
+    CHECK(index_type_parse("hash") == INDEX_TYPE_HASH);
+    CHECK(index_type_parse("btree") == INDEX_TYPE_BTREE);
+    CHECK(index_type_parse("unknown") == -1);
+    CHECK(index_type_parse(nullptr) == -1);
+    CHECK(strcmp(index_type_name(INDEX_TYPE_BST), "bst") == 0);
+    CHECK(strcmp(index_type_name(INDEX_TYPE_HASH), "hash") == 0);
+    CHECK(strcmp(index_type_name(INDEX_TYPE_BTREE), "btree") == 0);
+    train_index_init(&index);
+    CHECK(index.bst.root == nullptr);
+    CHECK(index.btree.root == nullptr);
+    hash_table_init(&table);
+    table.count = 0;
+    train_index_destroy(&index);
+    CHECK(index.bst.root == nullptr);
+    CHECK(index.btree.root == nullptr);
+    train_index_destroy(&index);
+    hash_table_destroy(&table);
+}
+
 // 测试编组单链表和每节车厢的座席池。
 static void test_groups_and_seats(void)
 {
@@ -621,6 +843,11 @@ int main(void)
 
     test_date_utils();
     test_seqlist();
+    test_kmp();
+    test_bst();
+    test_hash();
+    test_btree();
+    test_index_wrapper();
     test_groups_and_seats();
     test_services_and_persistence();
 

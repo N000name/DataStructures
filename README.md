@@ -258,6 +258,11 @@ make run-qt                    # 构建并启动 Qt 界面（推荐）
 │   ├── state.cpp                    # 按日期状态装载与自动开行
 │   ├── route.cpp                    # 路网最短路与经停时刻
 │   ├── services.cpp                 # 业务服务层（车次/编组/购票/中转/路线/模板）
+│   ├── kmp.cpp                      # KMP 字符串匹配（中文关键词站名搜索）
+│   ├── bst.cpp                      # 普通二叉搜索树（车次编号索引）
+│   ├── hash.cpp                     # 自写 FNV-1a 开放寻址哈希表（车次编号索引）
+│   ├── btree.cpp                    # 固定 4 阶 B 树（插入/分裂/查找/销毁）
+│   ├── index.cpp                    # 当前日期车次的三种索引统一封装
 │   ├── cmds.cpp                     # CLI 子命令实现
 │   └── tui.cpp                      # 全屏 TUI
 ├── qt/
@@ -583,7 +588,7 @@ railsys_asan         AddressSanitizer 构建
 tests/test_core      核心测试程序
 ```
 
-`make test` 覆盖日期校验、窗口边界、跨日座席隔离、只读权限、旧数据清理、顺序表、编组、座席统计和持久化。
+`make test` 覆盖日期校验、窗口边界、跨日座席隔离、只读权限、旧数据清理、顺序表、编组、座席统计、持久化，以及 KMP、BST、哈希表、4 阶 B 树和索引封装的命中/未命中/边界测试。
 
 ## 子命令
 
@@ -607,6 +612,9 @@ tests/test_core      核心测试程序
 | `seat alloc --date 日期 --train 编号 --coach 编号 [--count N]` | 从指定日期的车厢分配座席 |
 | `seat free --date 日期 --train 编号 --coach 编号 --id 座席号` | 释放指定日期的座席 |
 | `seat list [--date 日期] --train 编号 --coach 编号` | 打印指定日期、指定车厢的已占用座席 |
+| `search station --keyword 关键词` | 用 KMP 在 `data/stations.csv` 的站名中搜索，输出 `station\tcity\tstation\tgrade` |
+| `index query --type bst\|hash\|btree --id 车次` | 用指定索引查询当前日期车次，输出 `index\ttype\tid\tfrom\tto\tdepart\tarrive` |
+| `index bench --queries 100000` | 用同一份当前日期车次分别构建三种索引并执行同样次数查询，输出 `type\tbuild_ms\tquery_ms\tfound` 表头及 bst/hash/btree 三行 |
 
 另有交互式界面：
 
@@ -647,6 +655,50 @@ tests/test_core      核心测试程序
 ./railsys train add --date 2026-11-30 \
   --id P1 --from A --to B --depart 01:00 --arrive 02:00
 ```
+
+## 检索数据结构（KMP / BST / 哈希表 / B 树）
+
+在不改变原有业务数据与持久化文件的前提下，核心层新增四种检索结构，统一数据源为当前日期状态 `RailsysState.trains`，索引仅在内存中按需构建，不写入任何文件。
+
+### 实现概览与复杂度
+
+| 结构 | 实现方式 | 时间复杂度 | 空间复杂度 | 适用场景 | 代码地址 |
+| --- | --- | --- | --- | --- | --- |
+| KMP | 自求 `next` 数组（最长相等前后缀），主串指针不回退，按字节匹配 UTF-8 | 预处理 O(m)，匹配 O(n+m) | O(m) | 站点名称等中文关键词子串搜索 | `src/kmp.cpp` |
+| 普通 BST | 按车次编号字典序插入，左小右大，不旋转不平衡 | 平均 O(log n)，最坏 O(n) | O(n) | 数据量较小、需要有序动态集合的简单索引 | `src/bst.cpp` |
+| 哈希表 | 自写 FNV-1a 32 位哈希；开放寻址 + 线性探测，容量 1024 | 平均 O(1)，最坏 O(n) | O(1024) | 高频按车次编号精确查询（如购票/改签前校验） | `src/hash.cpp` |
+| 4 阶 B 树 | 每节点最多 3 个关键字；插入前对满子节点预分裂，保持所有叶子同层 | 查找/插入 O(log_4 n) | O(n) | 大规模有序索引、减少树高与节点访问次数 | `src/btree.cpp` |
+| 统一索引封装 | `TrainIndex` 同时持有三者；`train_index_build_type` 可单独构建某一种，`train_index_query` 先查索引再取车次 | 构建 O(n log n) / O(n) | O(n) | CLI 查询与性能基准测试 | `src/index.cpp` |
+
+### CLI 示例
+
+```bash
+# KMP 中文站名搜索：输出 station  city  station  grade
+./railsys search station --keyword 北京
+# station	北京	北京南	特等站
+# station	北京	北京西	特等站
+
+# 三种索引查询当前日期车次：输出 index  type  id  from  to  depart  arrive
+./railsys index query --type bst --id G1001
+./railsys index query --type hash --id G1001
+./railsys index query --type btree --id G1001
+# index	bst	G1001	北京南	上海虹桥	06:00	10:11
+
+# 三种索引性能对比：表头 type build_ms query_ms found，随后 bst/hash/btree 三行
+./railsys index bench --queries 100000
+# type	build_ms	query_ms	found
+# bst	0.079	30.690	100000
+# hash	0.008	1.731	100000
+# btree	0.060	3.737	100000
+```
+
+### 选择建议
+
+- 站名/线路名等中文关键词搜索使用 KMP，线性时间且不需要额外索引存储；
+- 车次数量较小（如本项目每天 220 趟）时，BST 实现简单且支持有序遍历；
+- 按编号精确查询最频繁时使用哈希表，平均 O(1)，但需接受固定容量与开放寻址探测；
+- 需要稳定对数级查找、范围查询或未来数据量增长到数万级以上时，B 树比普通 BST 更稳健，也更接近数据库/文件系统索引的思想；
+- 三种索引查询结果由验证脚本与单元测试交叉校验，保证一致。
 
 ## TUI 操作
 

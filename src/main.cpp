@@ -23,6 +23,12 @@ static const Cmd kCommands[] = {
     {"seat", "list", cmd_seat_list, "列出已占用座席"},
     {"ticket", "buy", cmd_ticket_buy, "按区间购票并出票"},
     {"ticket", "transfer", cmd_ticket_transfer, "查询中转优选方案"},
+    {"search", "station", cmd_search_station,
+     "用 KMP 在站点名称中搜索关键词"},
+    {"index", "query", cmd_index_query,
+     "用 BST/哈希/B树索引查询当前日期车次"},
+    {"index", "bench", cmd_index_bench,
+     "构建三种索引并测试相同查询次数性能"},
 };
 
 static const int kCommandCount =
@@ -34,6 +40,9 @@ static void print_usage(void)
     printf("用法: railsys <noun> <action> [参数]\n");
     printf("      railsys train seed\n");
     printf("      railsys train route --id <id>\n");
+    printf("      railsys search station --keyword <关键词>\n");
+    printf("      railsys index query --type bst|hash|btree --id <车次>\n");
+    printf("      railsys index bench --queries 100000\n");
     printf("      railsys train list [--date YYYY-MM-DD] "
            "[--from 站名] [--to 站名]\n");
     printf("      railsys tui [--date YYYY-MM-DD]\n");
