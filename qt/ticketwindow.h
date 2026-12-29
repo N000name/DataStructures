@@ -120,6 +120,7 @@ private:
     void gotoPage(int index);
     void setStepText(const QString &text);
     void updateStepper(int currentPage);
+    void addScrollablePage(QWidget *page, int minHeight);
     void showTrainsRoute();
     const Train *selectedTrain() const;
     QStringList typesForPrefix(QChar prefix) const;

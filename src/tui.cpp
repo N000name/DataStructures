@@ -1735,6 +1735,18 @@ static void tui_create_from_template(TuiState *state)
     if (!tui_require_edit(state)) {
         return;
     }
+    {
+        Group *g = group_find(state->core->groups,
+                              state->core->group_count,
+                              template_train->id);
+
+        if (g == nullptr || g->head == nullptr) {
+            tui_set_message(state, 1,
+                            "列车 %s 尚未编组，请先完成编组后再发车",
+                            template_train->id);
+            return;
+        }
+    }
     if (state->core->rail_lines.length > 0) {
         to[0] = '\0';
     } else {

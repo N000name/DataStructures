@@ -81,6 +81,14 @@ QTableWidget *makeTable(QWidget *parent,
     return table;
 }
 
+bool trainHasFormation(const RailsysState *state, const char *trainId)
+{
+    Group *g = group_find((Group *)state->groups, state->group_count,
+                          trainId);
+
+    return g != nullptr && g->head != nullptr;
+}
+
 // 路线详情对话框
 class RouteDialog : public QDialog
 {
@@ -1253,6 +1261,9 @@ public:
                     nullptr) {
                     continue;
                 }
+                if (!trainHasFormation(state, tpl->id)) {
+                    continue;
+                }
                 spareIds.push_back(qs(tpl->id));
             }
             std::stable_sort(spareIds.begin(), spareIds.end(),
@@ -1269,7 +1280,8 @@ public:
                              });
             for (const QString &sid : spareIds) {
                 trainCombo->addItem(
-                    QStringLiteral("%1（现有空闲列车）").arg(sid), sid);
+                    QStringLiteral("%1（现有空闲列车，已编组）").arg(sid),
+                    sid);
             }
         }
         routeCombo = new QComboBox(this);
@@ -1636,6 +1648,17 @@ AdminWindow::AdminWindow(QWidget *parent)
     tabs = new QTabWidget(this);
     root->addWidget(tabs, 1);
 
+    auto addScrollableTab = [this](QWidget *page, const QString &title,
+                                   int minHeight) {
+        QScrollArea *scroll = new QScrollArea();
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        page->setMinimumHeight(minHeight);
+        scroll->setWidget(page);
+        tabs->addTab(scroll, title);
+    };
+
     // ---- 车次页 ----
     {
         QWidget *page = new QWidget();
@@ -1678,7 +1701,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         buttons->addWidget(delBtn);
         buttons->addStretch();
         layout->addLayout(buttons);
-        tabs->addTab(page, QStringLiteral("车次"));
+        addScrollableTab(page, QStringLiteral("车次"), 700);
         auto refresh = [this]() { refreshTrains(); };
         connect(trainFromEdit, &QLineEdit::textChanged, this,
                 [refresh](const QString &) { refresh(); });
@@ -1740,6 +1763,11 @@ AdminWindow::AdminWindow(QWidget *parent)
             QStringLiteral("选择路线发车"));
         runBtn->setObjectName(QStringLiteral("success"));
         runBtn->setCursor(Qt::PointingHandCursor);
+        QPushButton *formationBtn = new QPushButton(
+            QStringLiteral("设置编组"));
+        formationBtn->setCursor(Qt::PointingHandCursor);
+        formationBtn->setToolTip(
+            QStringLiteral("发车前必须先完成编组：为列车选择模板编组或自定义编组"));
         QPushButton *routeBtn = new QPushButton(
             QStringLiteral("查看路线"));
         QPushButton *delBtn = new QPushButton(
@@ -1749,6 +1777,7 @@ AdminWindow::AdminWindow(QWidget *parent)
             QStringLiteral("一键开行每日计划路线"));
         seedBtn->setObjectName(QStringLiteral("warn"));
         buttons->addWidget(newBtn);
+        buttons->addWidget(formationBtn);
         buttons->addWidget(runBtn);
         buttons->addWidget(routeBtn);
         buttons->addWidget(delBtn);
@@ -1756,11 +1785,13 @@ AdminWindow::AdminWindow(QWidget *parent)
         buttons->addWidget(seedBtn);
         buttons->addStretch();
         layout->addLayout(buttons);
-        tabs->addTab(page, QStringLiteral("列车"));
+        addScrollableTab(page, QStringLiteral("列车"), 720);
         connect(templateSearchEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshTemplates(); });
         connect(newBtn, &QPushButton::clicked, this,
                 [this]() { createTemplate(); });
+        connect(formationBtn, &QPushButton::clicked, this,
+                [this]() { configureFormation(); });
         connect(runBtn, &QPushButton::clicked, this,
                 [this]() { runTemplateOnRoute(); });
         connect(routeBtn, &QPushButton::clicked, this,
@@ -1868,7 +1899,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         buttons->addWidget(delRouteBtn);
         buttons->addStretch();
         layout->addLayout(buttons);
-        tabs->addTab(page, QStringLiteral("路线"));
+        addScrollableTab(page, QStringLiteral("路线"), 700);
         connect(routeSearchEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshRoutes(); });
         connect(routeFilterCombo,
@@ -1919,7 +1950,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         tip->setObjectName(QStringLiteral("muted"));
         tip->setWordWrap(true);
         layout->addWidget(tip);
-        tabs->addTab(page, QStringLiteral("运行图"));
+        addScrollableTab(page, QStringLiteral("运行图"), 650);
         connect(diagramLineCombo,
                 QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this](int) { refreshDiagram(); });
@@ -1953,7 +1984,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         layout->addWidget(stationSearchEdit);
         stationTable = makeTable(page, {"站点", "城市", "等级", "可作端点"});
         layout->addWidget(stationTable, 1);
-        tabs->addTab(page, QStringLiteral("站点"));
+        addScrollableTab(page, QStringLiteral("站点"), 680);
         connect(stationSearchEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshStations(); });
     }
@@ -2004,7 +2035,7 @@ AdminWindow::AdminWindow(QWidget *parent)
         right->addLayout(coachButtons);
         layout->addLayout(right, 1);
 
-        tabs->addTab(page, QStringLiteral("编组"));
+        addScrollableTab(page, QStringLiteral("编组"), 700);
         connect(groupSearchEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshGroups(); });
         connect(groupTable, &QTableWidget::currentCellChanged, this,
@@ -2056,7 +2087,7 @@ AdminWindow::AdminWindow(QWidget *parent)
                                           "电子邮箱", "车厢", "座位",
                                           "上车站", "下车站"});
         layout->addWidget(passengerTable, 1);
-        tabs->addTab(page, QStringLiteral("乘客"));
+        addScrollableTab(page, QStringLiteral("乘客"), 680);
         connect(passengerGroupCombo,
                 QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this](int) { refreshPassengers(); });
@@ -2332,7 +2363,7 @@ void AdminWindow::refreshTemplates()
         QString statusText;
         QString depart;
         QString arrive;
-        QString coachesText = QStringLiteral("—");
+        QString coachesText = QStringLiteral("未编组");
         QString paxText = QStringLiteral("—");
         int statusCode = -1;
         QColor bg;
@@ -2392,9 +2423,11 @@ void AdminWindow::refreshTemplates()
 
                 memset(&stats, 0, sizeof(stats));
                 service_train_seat_stats(&state, t->id, &stats);
-                coachesText = QStringLiteral("%1节 / %2座")
-                                  .arg(count)
-                                  .arg(stats.total);
+                if (count > 0) {
+                    coachesText = QStringLiteral("%1节 / %2座")
+                                      .arg(count)
+                                      .arg(stats.total);
+                }
             }
             {
                 int pax = 0;
@@ -2454,7 +2487,9 @@ void AdminWindow::refreshTemplates()
                      c = c->next) {
                     ++count;
                 }
-                coachesText = QStringLiteral("%1节").arg(count);
+                if (count > 0) {
+                    coachesText = QStringLiteral("%1节").arg(count);
+                }
             }
         }
         if (!search.isEmpty() &&
@@ -2569,6 +2604,19 @@ void AdminWindow::runTemplateOnRoute()
     }
     std::string trainId = tpl->id;
     std::string currentStation = tpl->current_station;
+    if (!trainHasFormation(&state, trainId.c_str())) {
+        if (QMessageBox::question(
+                this, QStringLiteral("尚未编组"),
+                QStringLiteral("列车 %1 尚未编组。\n按运营规则需先完成编组后才能发车，"
+                               "是否立即设置编组？")
+                    .arg(qs(trainId.c_str()))) != QMessageBox::Yes) {
+            return;
+        }
+        if (!setupFormationForTrain(qs(trainId.c_str()))) {
+            return;
+        }
+        refreshAll();
+    }
     RoutePickDialog dialog(this, &state, qs(trainId.c_str()),
                            qs(currentStation.c_str()));
     if (dialog.exec() == QDialog::Accepted && dialog.created) {
@@ -2921,7 +2969,10 @@ void AdminWindow::dispatchRoute()
         if (seqlist_find_by_id(&state.trains, t->id) != nullptr) {
             continue;
         }
-        candidates << QStringLiteral("%1（当前站 %2）")
+        if (!trainHasFormation(&state, t->id)) {
+            continue;
+        }
+        candidates << QStringLiteral("%1（当前站 %2，已编组）")
                           .arg(qs(t->id), qs(t->current_station));
         ids.push_back(qs(t->id));
     }
@@ -2972,6 +3023,16 @@ void AdminWindow::dispatchRoute()
                                  qs(error.message));
             return;
         }
+        if (QMessageBox::question(
+                this, QStringLiteral("先编组后发车"),
+                QStringLiteral("新车 %1 已创建，当前站 %2。\n"
+                               "按运营规则需先完成编组才能发车，是否立即设置编组？")
+                    .arg(trainId, qs(route->from))) != QMessageBox::Yes ||
+            !setupFormationForTrain(trainId)) {
+            refreshAll();
+            return;
+        }
+        refreshAll();
     } else {
         int idx = candidates.indexOf(choice);
         if (idx < 0 || idx >= (int)ids.size()) {
@@ -3320,6 +3381,114 @@ void AdminWindow::deleteTrain()
     showMessage(QStringLiteral("已删除车次 %1").arg(qs(id.c_str())));
 }
 
+bool AdminWindow::setupFormationForTrain(const QString &trainId)
+{
+    bool ok = false;
+    QStringList modes = {QStringLiteral("模板编组"),
+                         QStringLiteral("自定义编组")};
+    QString mode = QInputDialog::getItem(
+        this, QStringLiteral("设置编组"),
+        QStringLiteral("为列车 %1 选择编组方式:").arg(trainId),
+        modes, 0, false, &ok);
+    if (!ok) {
+        return false;
+    }
+    RailsysError error;
+    if (mode == modes[0]) {
+        QStringList tplNames;
+        for (int i = 0; i < state.formation_templates.length; ++i) {
+            tplNames << qs(state.formation_templates.data[i].name);
+        }
+        QString name = QInputDialog::getItem(
+            this, QStringLiteral("选择模板编组"),
+            QStringLiteral("模板:"), tplNames, 0, false, &ok);
+        if (!ok) {
+            return false;
+        }
+        int idx = tplNames.indexOf(name);
+        const FormationTemplate *tpl =
+            &state.formation_templates.data[idx];
+        if (service_group_create(
+                &state, trainId.toUtf8().constData(),
+                tpl->type_ids[0], &error) != 0) {
+            QMessageBox::warning(this, QStringLiteral("创建编组失败"),
+                                 qs(error.message));
+            return false;
+        }
+        for (int c = 1; c < tpl->coach_count; ++c) {
+            if (service_group_add_coach(
+                    &state, trainId.toUtf8().constData(), nullptr,
+                    tpl->type_ids[c], &error) != 0) {
+                QMessageBox::warning(this, QStringLiteral("创建编组失败"),
+                                     qs(error.message));
+                return true;
+            }
+        }
+        return true;
+    }
+    QStringList typeNames;
+    std::vector<QString> typeIds;
+    for (int i = 0; i < state.coach_types.length; ++i) {
+        typeNames << qs(state.coach_types.data[i].name);
+        typeIds.push_back(qs(state.coach_types.data[i].id));
+    }
+    QString name = QInputDialog::getItem(
+        this, QStringLiteral("自定义编组"),
+        QStringLiteral("第一节车厢类型:"), typeNames, 0, false, &ok);
+    if (!ok) {
+        return false;
+    }
+    int idx = typeNames.indexOf(name);
+    if (service_group_create(
+            &state, trainId.toUtf8().constData(),
+            typeIds[idx].toUtf8().constData(), &error) != 0) {
+        QMessageBox::warning(this, QStringLiteral("创建编组失败"),
+                             qs(error.message));
+        return false;
+    }
+    return true;
+}
+
+void AdminWindow::configureFormation()
+{
+    const Train *tpl = selectedTemplate();
+
+    if (tpl == nullptr) {
+        showMessage(QStringLiteral("请先选择一辆列车"), true);
+        return;
+    }
+    if (!date_can_edit(state.current_date, state.today)) {
+        showMessage(QStringLiteral("当前日期只读，无法编辑编组"), true);
+        return;
+    }
+    std::string trainId = tpl->id;
+    if (trainHasFormation(&state, trainId.c_str())) {
+        Group *g = group_find(state.groups, state.group_count,
+                              trainId.c_str());
+        int count = 0;
+
+        for (const Coach *c = g != nullptr ? g->head : nullptr;
+             c != nullptr; c = c->next) {
+            ++count;
+        }
+        showMessage(QStringLiteral("列车 %1 已编组（%2 节车厢），可在编组页继续调整")
+                        .arg(qs(trainId.c_str()))
+                        .arg(count));
+        if (groupSearchEdit != nullptr) {
+            groupSearchEdit->setText(qs(trainId.c_str()));
+        }
+        tabs->setCurrentIndex(5);
+        return;
+    }
+    if (!setupFormationForTrain(qs(trainId.c_str()))) {
+        return;
+    }
+    refreshAll();
+    showMessage(
+        QStringLiteral("已为列车 %1 完成编组，现在可以点击“选择路线发车”")
+            .arg(qs(trainId.c_str())));
+}
+
 void AdminWindow::createGroup()
 {
     if (!date_can_edit(state.current_date, state.today)) {
@@ -3328,92 +3497,60 @@ void AdminWindow::createGroup()
     }
     QStringList candidates;
     std::vector<QString> ids;
+
+    for (int i = 0; i < state.templates.length; ++i) {
+        const Train *tpl = &state.templates.data[i];
+
+        if (trainHasFormation(&state, tpl->id)) {
+            continue;
+        }
+        bool isToday =
+            seqlist_find_by_id(&state.trains, tpl->id) != nullptr;
+        candidates << QStringLiteral("%1（%2，当前站 %3，未编组）")
+                          .arg(qs(tpl->id),
+                               isToday ? QStringLiteral("今日车次")
+                                       : QStringLiteral("列车模板"),
+                               qs(tpl->current_station));
+        ids.push_back(qs(tpl->id));
+    }
     for (int i = 0; i < state.trains.length; ++i) {
         const char *id = state.trains.data[i].id;
-        if (group_find(state.groups, state.group_count, id) == nullptr) {
-            candidates << qs(id);
-            ids.push_back(qs(id));
+
+        if (trainHasFormation(&state, id)) {
+            continue;
         }
+        if (seqlist_find_by_id((SeqList *)&state.templates, id) !=
+            nullptr) {
+            continue;
+        }
+        candidates << QStringLiteral("%1（今日车次，当前站 %2，未编组）")
+                          .arg(qs(id), qs(state.trains.data[i].from));
+        ids.push_back(qs(id));
     }
     if (candidates.isEmpty()) {
-        showMessage(QStringLiteral("没有未编组的车次"), true);
+        showMessage(QStringLiteral("所有列车均已完成编组"), false);
         return;
     }
     bool ok = false;
-    QString trainId = QInputDialog::getItem(
-        this, QStringLiteral("新建编组"), QStringLiteral("选择车次:"),
+    QString choice = QInputDialog::getItem(
+        this, QStringLiteral("新建编组"),
+        QStringLiteral("选择未编组的列车（含尚未发车的备用列车）:"),
         candidates, 0, false, &ok);
-    if (!ok || trainId.isEmpty()) {
+    if (!ok || choice.isEmpty()) {
         return;
     }
-    QStringList modes = {QStringLiteral("模板编组"),
-                         QStringLiteral("自定义编组")};
-    QString mode = QInputDialog::getItem(
-        this, QStringLiteral("新建编组"), QStringLiteral("编组方式:"),
-        modes, 0, false, &ok);
-    if (!ok) {
+    int idx = candidates.indexOf(choice);
+
+    if (idx < 0 || idx >= (int)ids.size()) {
         return;
     }
-    RailsysError error;
-    if (mode == modes[0]) {
-        QStringList tplNames;
-        std::vector<QString> tplIds;
-        for (int i = 0; i < state.formation_templates.length; ++i) {
-            tplNames << qs(state.formation_templates.data[i].name);
-            tplIds.push_back(qs(state.formation_templates.data[i].id));
-        }
-        QString name = QInputDialog::getItem(
-            this, QStringLiteral("选择模板编组"),
-            QStringLiteral("模板:"), tplNames, 0, false, &ok);
-        if (!ok) {
-            return;
-        }
-        int idx = tplNames.indexOf(name);
-        const FormationTemplate *tpl =
-            &state.formation_templates.data[idx];
-        if (service_group_create(
-                &state, trainId.toUtf8().constData(),
-                tpl->type_ids[0], &error) != 0) {
-            QMessageBox::warning(this, QStringLiteral("创建失败"),
-                                 qs(error.message));
-            return;
-        }
-        for (int c = 1; c < tpl->coach_count; ++c) {
-            if (service_group_add_coach(
-                    &state, trainId.toUtf8().constData(), nullptr,
-                    tpl->type_ids[c], &error) != 0) {
-                QMessageBox::warning(this, QStringLiteral("创建失败"),
-                                     qs(error.message));
-                break;
-            }
-        }
-        refreshGroups();
-        showMessage(QStringLiteral("已为 %1 按模板 %2 创建编组")
-                        .arg(trainId, qs(tpl->name)));
-    } else {
-        QStringList typeNames;
-        std::vector<QString> typeIds;
-        for (int i = 0; i < state.coach_types.length; ++i) {
-            typeNames << qs(state.coach_types.data[i].name);
-            typeIds.push_back(qs(state.coach_types.data[i].id));
-        }
-        QString name = QInputDialog::getItem(
-            this, QStringLiteral("自定义编组"),
-            QStringLiteral("第一节车厢类型:"), typeNames, 0, false, &ok);
-        if (!ok) {
-            return;
-        }
-        int idx = typeNames.indexOf(name);
-        if (service_group_create(
-                &state, trainId.toUtf8().constData(),
-                typeIds[idx].toUtf8().constData(), &error) != 0) {
-            QMessageBox::warning(this, QStringLiteral("创建失败"),
-                                 qs(error.message));
-            return;
-        }
-        refreshGroups();
-        showMessage(QStringLiteral("已为 %1 创建自定义编组").arg(trainId));
+    QString trainId = ids[idx];
+
+    if (!setupFormationForTrain(trainId)) {
+        return;
     }
+    refreshAll();
+    showMessage(QStringLiteral("已为 %1 创建编组").arg(trainId));
 }
 
 void AdminWindow::addCoach()

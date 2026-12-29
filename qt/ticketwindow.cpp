@@ -219,6 +219,17 @@ void TicketWindow::updateStepper(int currentPage)
     }
 }
 
+void TicketWindow::addScrollablePage(QWidget *page, int minHeight)
+{
+    page->setMinimumHeight(minHeight);
+    QScrollArea *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidget(page);
+    stack->addWidget(scroll);
+}
+
 void TicketWindow::gotoPage(int index)
 {
     stack->setCurrentIndex(index);
@@ -444,7 +455,7 @@ void TicketWindow::buildPage1()
     buttons->addStretch();
     buttons->addWidget(next1Button);
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 560);
 
     connect(fromSearch, &QLineEdit::textChanged, this,
             [this](const QString &text) {
@@ -683,7 +694,7 @@ void TicketWindow::buildPage2()
     buttons->addStretch();
     buttons->addWidget(next2Button);
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 520);
 
     connect(back, &QPushButton::clicked, this,
             [this]() { gotoPage(0); });
@@ -860,7 +871,7 @@ void TicketWindow::buildPage3()
     buttons->addStretch();
     buttons->addWidget(next3Button);
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 420);
 
     connect(back, &QPushButton::clicked, this, [this]() {
         gotoPage(transferMode ? 6 : 1);
@@ -1101,7 +1112,7 @@ void TicketWindow::buildSeatPage()
     buttons->addStretch();
     buttons->addWidget(nextSeatButton);
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 560);
 
     connect(back, &QPushButton::clicked, this,
             [this]() { gotoPage(2); });
@@ -1485,7 +1496,7 @@ void TicketWindow::buildTransferPage()
     buttons->addStretch();
     buttons->addWidget(nextTransferButton);
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 540);
 
     connect(back, &QPushButton::clicked, this,
             [this]() { gotoPage(0); });
@@ -1688,7 +1699,7 @@ void TicketWindow::buildPage4()
     buttons->addWidget(submit);
     layout->addLayout(buttons);
     layout->addStretch();
-    stack->addWidget(page);
+    addScrollablePage(page, 520);
 
     connect(back, &QPushButton::clicked, this,
             [this]() { gotoPage(transferMode ? 2 : 3); });
@@ -1989,7 +2000,7 @@ void TicketWindow::buildPage5()
     buttons->addWidget(close);
     buttons->addStretch();
     layout->addLayout(buttons);
-    stack->addWidget(page);
+    addScrollablePage(page, 440);
 
     connect(again, &QPushButton::clicked, this, [this]() {
         char today[DATE_TEXT];

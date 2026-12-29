@@ -147,7 +147,17 @@ bk=$(tail -n +2 "data/state/bookings/$today.csv" | wc -l)
 n=$(./railsys train list 2>/dev/null | wc -l)
 [ "$n" = "220" ] && ok "train seed 补齐缺失车次" || bad "补齐后 $n 趟"
 
-echo "== 5b. 用现有列车修改每日行程 =="
+echo "== 5b. 先编组后发车与用现有列车修改每日行程 =="
+if ./railsys train reassign --id G1001 --train G9501 --depart 06:05 >/dev/null 2>&1; then
+  bad "未编组的列车未被拒绝发车"
+else
+  ok "未编组列车不能发车（先编组后发车）"
+fi
+if ./railsys group add --train G9501 --type second_seat >/dev/null 2>&1; then
+  ok "可为尚未发车的备用列车 G9501 预先编组"
+else
+  bad "为备用列车编组失败"
+fi
 out=$(./railsys train reassign --id G1001 --train G9501 --depart 06:05 2>/dev/null)
 echo "$out" | grep -q '^G9501	北京南	上海虹桥	06:05	10:16$' && ok "更换执行列车与出发时间（G1001 → G9501）" || bad "更换执行列车失败：$out"
 n=$(./railsys train list 2>/dev/null | wc -l)
@@ -171,6 +181,7 @@ fi
 ./railsys train reassign --id G1001 --train G1001 --route R001 --depart 06:00 >/dev/null 2>&1
 ./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1001" && $2=="北京南" && $3=="上海虹桥" && $4=="06:00" {found=1} END{exit found?0:1}' \
   && ok "行程恢复为原始 G1001 北京南→上海虹桥 06:00" || bad "恢复原始行程失败"
+./railsys group del --train G9501 --coach 1号车 >/dev/null 2>&1 || true
 
 echo "== 6. 日期隔离与只读 =="
 m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)

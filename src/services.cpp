@@ -11,6 +11,16 @@ static int ensure_group_for_train(RailsysState *state,
                                   const char *train_id,
                                   RailsysError *error);
 
+// 判断列车是否已完成编组（存在编组且至少一节车厢）。
+static int train_has_formation(const RailsysState *state,
+                               const char *train_id)
+{
+    Group *g = group_find((Group *)state->groups, state->group_count,
+                          train_id);
+
+    return g != nullptr && g->head != nullptr;
+}
+
 // 判断当前日期是否允许修改，不允许时写入错误文本。
 static int require_editable(const RailsysState *state, RailsysError *error)
 {
@@ -440,11 +450,14 @@ static int template_available_for_route(const RailsysState *state,
 // 3) 最后任意当前站等于出发站且未占用的列车。
 static int choose_template_for_route(const RailsysState *state,
                                      const DailyPlanService *plan,
+                                     int require_formation,
                                      char out_id[16])
 {
     int i;
 
-    if (template_available_for_route(state, plan->id, plan->from)) {
+    if (template_available_for_route(state, plan->id, plan->from) &&
+        (require_formation == 0 ||
+         train_has_formation(state, plan->id))) {
         snprintf(out_id, 16, "%s", plan->id);
         return 1;
     }
@@ -454,7 +467,9 @@ static int choose_template_for_route(const RailsysState *state,
         if (tpl->id[0] != plan->id[0]) {
             continue;
         }
-        if (template_available_for_route(state, tpl->id, plan->from)) {
+        if (template_available_for_route(state, tpl->id, plan->from) &&
+            (require_formation == 0 ||
+             train_has_formation(state, tpl->id))) {
             snprintf(out_id, 16, "%s", tpl->id);
             return 1;
         }
@@ -462,7 +477,9 @@ static int choose_template_for_route(const RailsysState *state,
     for (i = 0; i < state->templates.length; ++i) {
         const Train *tpl = &state->templates.data[i];
 
-        if (template_available_for_route(state, tpl->id, plan->from)) {
+        if (template_available_for_route(state, tpl->id, plan->from) &&
+            (require_formation == 0 ||
+             train_has_formation(state, tpl->id))) {
             snprintf(out_id, 16, "%s", tpl->id);
             return 1;
         }
@@ -473,7 +490,8 @@ static int choose_template_for_route(const RailsysState *state,
 // 用指定列车与每日计划路线创建当天车次（自动建编组）。
 static int create_train_on_plan_with_template(
     RailsysState *state, const DailyPlanService *plan,
-    const char *train_id, RailsysError *error)
+    const char *train_id, int auto_create_formation,
+    RailsysError *error)
 {
     Train actual;
     const char *stops[MAX_ROUTE_STOPS];
@@ -504,11 +522,17 @@ static int create_train_on_plan_with_template(
     } else if (route_plan_train(state, &actual, error) != 0) {
         return -1;
     }
+    if (auto_create_formation == 0 &&
+        !train_has_formation(state, train_id)) {
+        railsys_error_set(error, "列车 %s 尚未编组，无法发车", train_id);
+        return -1;
+    }
     if (seqlist_add(&state->trains, &actual) != 0) {
         railsys_error_set(error, "train storage is full");
         return -1;
     }
-    if (ensure_group_for_train(state, train_id, error) != 0) {
+    if (auto_create_formation != 0 &&
+        ensure_group_for_train(state, train_id, error) != 0) {
         return -1;
     }
     return 0;
@@ -517,6 +541,7 @@ static int create_train_on_plan_with_template(
 // 按每日计划路线逐条调度可用列车，统计开行/跳过/缺车数量。
 static int dispatch_daily_routes(RailsysState *state, int *created,
                                  int *skipped, int *missing,
+                                 int auto_create_formation,
                                  RailsysError *error)
 {
     int made = 0;
@@ -550,12 +575,14 @@ static int dispatch_daily_routes(RailsysState *state, int *created,
             ++skip;
             continue;
         }
-        if (!choose_template_for_route(state, plan, chosen)) {
+        if (!choose_template_for_route(state, plan,
+                                       auto_create_formation == 0 ? 1 : 0,
+                                       chosen)) {
             ++miss;
             continue;
         }
-        if (create_train_on_plan_with_template(state, plan, chosen,
-                                               error) != 0) {
+        if (create_train_on_plan_with_template(
+                state, plan, chosen, auto_create_formation, error) != 0) {
             return -1;
         }
         ++made;
@@ -602,7 +629,7 @@ int service_create_all_trains(RailsysState *state, int *created,
         railsys_error_set(error, "rail line data missing");
         return -1;
     }
-    if (dispatch_daily_routes(state, &made, &skip, &miss, error) != 0) {
+    if (dispatch_daily_routes(state, &made, &skip, &miss, 0, error) != 0) {
         return -1;
     }
     if (train_state_save(state, error) != 0 ||
@@ -1632,7 +1659,7 @@ int service_ensure_daily_trains(RailsysState *state, RailsysError *error)
     if (state->templates.length == 0) {
         return 0;
     }
-    if (dispatch_daily_routes(state, &created, &skipped, &missing,
+    if (dispatch_daily_routes(state, &created, &skipped, &missing, 1,
                               error) != 0) {
         return -1;
     }
@@ -1898,6 +1925,12 @@ int service_create_train_on_route(RailsysState *state,
                           tpl->current_station, plan->from);
         return -1;
     }
+    if (!train_has_formation(state, train_id)) {
+        railsys_error_set(
+            error, "列车 %s 尚未编组，请先在编组页完成编组后再发车",
+            train_id);
+        return -1;
+    }
     if (strcmp(plan->from, plan->to) == 0) {
         railsys_error_set(error, "出发站与终点站相同，无法发车");
         return -1;
@@ -1991,6 +2024,12 @@ int service_create_train_on_route_def(RailsysState *state,
         railsys_error_set(error,
                           "当前站（%s）与出发站（%s）不同，无法发车",
                           tpl->current_station, route->from);
+        return -1;
+    }
+    if (!train_has_formation(state, train_id)) {
+        railsys_error_set(
+            error, "列车 %s 尚未编组，请先在编组页完成编组后再发车",
+            train_id);
         return -1;
     }
     if (strcmp(route->from, route->to) == 0) {
@@ -2754,6 +2793,13 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
             railsys_error_set(error, "该列车今日已开行: %s", target_id);
             return -1;
         }
+    }
+    if ((id_changed || route_changed) &&
+        !train_has_formation(state, target_id)) {
+        railsys_error_set(
+            error, "列车 %s 尚未编组，请先在编组页完成编组后再发车",
+            target_id);
+        return -1;
     }
     memset(&actual, 0, sizeof(actual));
     snprintf(actual.id, sizeof(actual.id), "%s", target_id);

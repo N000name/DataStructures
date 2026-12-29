@@ -94,6 +94,7 @@ private:
 
     void createTemplate();
     void runTemplateOnRoute();
+    void configureFormation();
     void createRoute();
     void dispatchRoute();
     void viewRoute();
@@ -111,6 +112,7 @@ private:
     void clearCoachSeats();
     void showSeatMap();
 
+    bool setupFormationForTrain(const QString &trainId);
     void showMessage(const QString &text, bool error = false);
     const Train *selectedTrain() const;
     const Train *selectedTemplate() const;
