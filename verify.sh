@@ -8,6 +8,16 @@ bad() { echo "  FAIL  $1"; fail=$((fail+1)); }
 today=$(date +%F)
 tomorrow=$(date -d "$today +1 day" +%F)
 yesterday=$(date -d "$today -1 day" +%F)
+day_type=$(python3 - "$today" <<'PYDAY'
+import sys, datetime
+print(datetime.date.fromisoformat(sys.argv[1]).toordinal() % 2)
+PYDAY
+)
+if [ "$day_type" = "0" ]; then
+  base_train=G1001
+else
+  base_train=G1002
+fi
 
 echo "== 0. 清理运行时状态 =="
 for d in trains groups routes bookings passengers seats; do
@@ -137,7 +147,7 @@ else
 fi
 
 echo "== 5. 删除车次级联清理与重开 =="
-./railsys train del --id G1001 >/dev/null 2>&1
+./railsys train del --id "$base_train" >/dev/null 2>&1
 n=$(./railsys train list 2>/dev/null | wc -l)
 [ "$n" = "219" ] && ok "删除后 219 趟" || bad "删除后 $n 趟"
 pax=$(tail -n +2 "data/state/passengers/$today.csv" | wc -l)
@@ -148,7 +158,7 @@ n=$(./railsys train list 2>/dev/null | wc -l)
 [ "$n" = "220" ] && ok "train seed 补齐缺失车次" || bad "补齐后 $n 趟"
 
 echo "== 5b. 先编组后发车与用现有列车修改每日行程 =="
-if ./railsys train reassign --id G1001 --train G9501 --depart 06:05 >/dev/null 2>&1; then
+if ./railsys train reassign --id "$base_train" --train G9501 --depart 06:05 >/dev/null 2>&1; then
   bad "未编组的列车未被拒绝发车"
 else
   ok "未编组列车不能发车（先编组后发车）"
@@ -158,8 +168,8 @@ if ./railsys group add --train G9501 --type second_seat >/dev/null 2>&1; then
 else
   bad "为备用列车编组失败"
 fi
-out=$(./railsys train reassign --id G1001 --train G9501 --depart 06:05 2>/dev/null)
-echo "$out" | grep -q '^G9501	北京南	上海虹桥	06:05	10:16$' && ok "更换执行列车与出发时间（G1001 → G9501）" || bad "更换执行列车失败：$out"
+out=$(./railsys train reassign --id "$base_train" --train G9501 --depart 06:05 2>/dev/null)
+echo "$out" | grep -q '^G9501	北京南	上海虹桥	06:05	10:16$' && ok "更换执行列车与出发时间（G1001 或 G1002 → G9501）" || bad "更换执行列车失败：$out"
 n=$(./railsys train list 2>/dev/null | wc -l)
 [ "$n" = "220" ] && ok "修改行程后当天车次仍为 220 趟" || bad "修改后车次 $n"
 stops=$(./railsys train route --id G9501 2>/dev/null | wc -l)
@@ -169,18 +179,18 @@ if ./railsys train reassign --id G9501 --train G6001 --depart 06:00 >/dev/null 2
 else
   ok "不在出发站的列车被拒绝（当前站校验）"
 fi
-out=$(./railsys train reassign --id G9501 --train G1001 --route R901 --depart 08:00 2>/dev/null)
-echo "$out" | grep -q '^G1001	北京南	杭州东	08:00' && ok "更换路线为自定义路线 R901（京杭线）" || bad "更换路线失败：$out"
-r=$(./railsys train route --id G1001 2>/dev/null | wc -l)
+out=$(./railsys train reassign --id G9501 --train "$base_train" --route R901 --depart 08:00 2>/dev/null)
+echo "$out" | grep -q "^${base_train}	北京南	杭州东	08:00" && ok "更换路线为自定义路线 R901（京杭线）" || bad "更换路线失败：$out"
+r=$(./railsys train route --id "$base_train" 2>/dev/null | wc -l)
 [ "$r" = "18" ] && ok "新路线经停 18 站" || bad "新路线经停 $r"
-if ./railsys train reassign --id G1001 --train G1001 --route R902 >/dev/null 2>&1; then
+if ./railsys train reassign --id "$base_train" --train "$base_train" --route R902 >/dev/null 2>&1; then
   bad "出发站不一致的路线未被拒绝"
 else
   ok "路线出发站与行程不一致被拒绝"
 fi
-./railsys train reassign --id G1001 --train G1001 --route R001 --depart 06:00 >/dev/null 2>&1
-./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1001" && $2=="北京南" && $3=="上海虹桥" && $4=="06:00" {found=1} END{exit found?0:1}' \
-  && ok "行程恢复为原始 G1001 北京南→上海虹桥 06:00" || bad "恢复原始行程失败"
+./railsys train reassign --id "$base_train" --train "$base_train" --route R001 --depart 06:00 >/dev/null 2>&1
+./railsys train list 2>/dev/null | awk -F'\t' -v base="$base_train" '$1==base && $2=="北京南" && $3=="上海虹桥" && $4=="06:00" {found=1} END{exit found?0:1}' \
+  && ok "行程恢复为原出发站 北京南→上海虹桥 06:00" || bad "恢复原始行程失败"
 ./railsys group del --train G9501 --coach 1号车 >/dev/null 2>&1 || true
 
 echo "== 5c. KMP 站点搜索与车次索引 =="
@@ -231,8 +241,9 @@ done
 
 # KMP 车次关键词搜索
 out=$(./railsys search train --keyword 北京 2>/dev/null)
-echo "$out" | grep -q '^train	G1001	北京南	上海虹桥	06:00	10:11$' \
-  && ok "KMP 车次关键词搜索命中 G1001" || bad "KMP 车次搜索失败"
+expected_train_line=$(./railsys train list 2>/dev/null | awk -F'\t' -v t="$base_train" '$1==t {printf "train\t%s\t%s\t%s\t%s\t%s",$1,$2,$3,$4,$5}')
+[ -n "$expected_train_line" ] && echo "$out" | grep -qx "$expected_train_line" \
+  && ok "KMP 车次关键词搜索命中 $base_train" || bad "KMP 车次搜索失败"
 if echo "$out" | awk -F'\t' 'NF!=6 || $1!="train" {exit 1}'; then
   ok "车次关键词搜索输出 6 列"
 else
@@ -278,6 +289,16 @@ fi
 echo "== 6. 日期隔离与只读 =="
 m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)
 [ "$m" = "220" ] && ok "次日自动开行 220 趟" || bad "次日车次 $m"
+dir_t1=$(./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1001"{print $2">"$3}')
+dir_t2=$(./railsys train list 2>/dev/null | awk -F'\t' '$1=="G1002"{print $2">"$3}')
+dir_m1=$(./railsys train list --date "$tomorrow" 2>/dev/null | awk -F'\t' '$1=="G1001"{print $2">"$3}')
+dir_m2=$(./railsys train list --date "$tomorrow" 2>/dev/null | awk -F'\t' '$1=="G1002"{print $2">"$3}')
+[ -n "$dir_t1" ] && [ "$dir_t1" != "$dir_m1" ] \
+  && ok "A/B日交替：G1001 次日改跑反向路线（$dir_t1 → $dir_m1）" \
+  || bad "A/B日交替失败：G1001 今日 $dir_t1 次日 $dir_m1"
+[ "$dir_t2" = "$dir_m1" ] && [ "$dir_t1" = "$dir_m2" ] \
+  && ok "A/B日交替：同区间 G1001/G1002 两列列车交换方向" \
+  || bad "A/B日交换方向失败：今日 $dir_t1 / $dir_t2，次日 $dir_m1 / $dir_m2"
 ./railsys train add --date "$yesterday" --id X1 --from 北京南 --to 上海虹桥 \
   --depart 09:00 --arrive 10:00 >/dev/null 2>&1
 [ "$?" = "1" ] && ok "过去日期只读" || bad "过去日期可写"

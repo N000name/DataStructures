@@ -420,6 +420,10 @@ int date_can_view(const char *date, const char *today);
 // 判断日期是否在可编辑窗口 today .. today+15。
 int date_can_edit(const char *date, const char *today);
 
+// 日常计划 A/B 日：0=A 日（默认方向），1=B 日（同区间两列列车交换方向），
+// 非法日期返回 -1。以 2026-12-30 为 A 日，相邻日期交替。
+int date_plan_day(const char *date);
+
 // 从 CSV 文件按表头装载车次，成功返回 0。
 int load_trains(const char *path, Train *out, int max, int *count,
                 RailsysError *error);
@@ -651,6 +655,16 @@ int service_template_add(RailsysState *state, const char *id,
                          const char *current_station, RailsysError *error);
 int service_template_del(RailsysState *state, const char *id,
                          RailsysError *error);
+
+// 日常计划 A/B 日调度辅助：
+// 查询模板在某日期的实际当前站（A 日为模板当前站，B 日为反向行程出发站；
+// 非每日计划模板保持模板当前站），成功返回 0。
+int daily_template_station(const RailsysState *state, const char *train_id,
+                           const char *date, char out_station[32]);
+// 查询某条每日计划路线（下标 plan_index）在指定日期应由哪列基础列车执行，
+// A 日为 plan.id，B 日为同区间对向计划路线的列车编号；成功返回 0。
+int daily_plan_expected_train(const RailsysState *state, int plan_index,
+                              const char *date, char out_id[16]);
 
 // 选择一条每日路线，由指定列车运行并在当天创建车次。
 int service_create_train_on_route(RailsysState *state,

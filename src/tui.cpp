@@ -1727,6 +1727,7 @@ static void tui_create_from_template(TuiState *state)
     char to[64];
     char depart[32];
     char arrive[32];
+    char effective_station[32];
 
     if (template_train == nullptr) {
         tui_set_message(state, 1, "模板库为空");
@@ -1734,6 +1735,12 @@ static void tui_create_from_template(TuiState *state)
     }
     if (!tui_require_edit(state)) {
         return;
+    }
+    if (daily_template_station(state->core, template_train->id,
+                               state->core->current_date,
+                               effective_station) != 0) {
+        snprintf(effective_station, sizeof(effective_station), "%s",
+                 template_train->current_station);
     }
     {
         Group *g = group_find(state->core->groups,
@@ -1750,8 +1757,7 @@ static void tui_create_from_template(TuiState *state)
     if (state->core->rail_lines.length > 0) {
         to[0] = '\0';
     } else {
-        int index = tui_pick_destination(state,
-                                        template_train->current_station);
+        int index = tui_pick_destination(state, effective_station);
 
         if (index < 0) {
             tui_set_message(state, 0, "已取消创建车次");
@@ -1780,9 +1786,9 @@ static void tui_create_from_template(TuiState *state)
                        template_train->id) != 0 ||
         tui_copy_field(train.current_station,
                        sizeof(train.current_station),
-                       template_train->current_station) != 0 ||
+                       effective_station) != 0 ||
         tui_copy_field(train.from, sizeof(train.from),
-                       template_train->current_station) != 0 ||
+                       effective_station) != 0 ||
         tui_copy_field(train.to, sizeof(train.to), to) != 0 ||
         tui_copy_field(train.depart, sizeof(train.depart),
                        depart) != 0 ||

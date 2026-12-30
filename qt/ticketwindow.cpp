@@ -225,7 +225,8 @@ void TicketWindow::reloadDate(const QString &date)
         updatingDate = false;
     }
     if (stepLabel != nullptr) {
-        stepLabel->setText(QStringLiteral("日期 ") + dateText);
+        stepLabel->setText(QStringLiteral("日期 ") + dateText +
+                           QStringLiteral(" · ") + planDayName(dateText));
     }
     resetFlow();
 }
@@ -305,7 +306,8 @@ void TicketWindow::resetFlow()
 void TicketWindow::setStepText(const QString &text)
 {
     Q_UNUSED(text);
-    stepLabel->setText(QStringLiteral("日期 ") + dateText);
+    stepLabel->setText(QStringLiteral("日期 ") + dateText + QStringLiteral(" · ") +
+                       planDayName(dateText));
 }
 
 void TicketWindow::updateStepper(int currentPage)

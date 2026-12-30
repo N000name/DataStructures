@@ -495,8 +495,8 @@ QString TrainDiagramWidget::buildTooltip(const QString &trainId) const
     if (state == nullptr) {
         return QString();
     }
-    const Train *train = seqlist_find_by_id(
-        (SeqList *)&state->trains, trainId.toUtf8().constData());
+    const Train *train =
+        train_index_lookup(state, trainId.toUtf8().constData());
 
     if (train == nullptr) {
         return QString();
@@ -539,8 +539,8 @@ void TrainDiagramWidget::mousePressEvent(QMouseEvent *event)
     QString hit = hitTest(event->pos());
 
     if (!hit.isEmpty() && state != nullptr && onTrainClicked) {
-        const Train *train = seqlist_find_by_id(
-            (SeqList *)&state->trains, hit.toUtf8().constData());
+        const Train *train =
+            train_index_lookup(state, hit.toUtf8().constData());
 
         if (train != nullptr) {
             onTrainClicked(train);

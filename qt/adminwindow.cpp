@@ -1254,11 +1254,21 @@ public:
                 if (strcmp(tpl->id, oldId) == 0) {
                     continue;
                 }
-                if (strcmp(tpl->current_station, old.from) != 0) {
-                    continue;
+                {
+                    char effective_station[32];
+
+                    if (daily_template_station(state, tpl->id,
+                                               state->current_date,
+                                               effective_station) != 0) {
+                        snprintf(effective_station,
+                                 sizeof(effective_station), "%s",
+                                 tpl->current_station);
+                    }
+                    if (strcmp(effective_station, old.from) != 0) {
+                        continue;
+                    }
                 }
-                if (seqlist_find_by_id(&state->trains, tpl->id) !=
-                    nullptr) {
+                if (train_index_lookup(state, tpl->id) != nullptr) {
                     continue;
                 }
                 if (!trainHasFormation(state, tpl->id)) {
@@ -1744,12 +1754,81 @@ AdminWindow::AdminWindow(QWidget *parent)
         layout->setContentsMargins(14, 12, 14, 12);
         layout->setSpacing(10);
         QHBoxLayout *filter = new QHBoxLayout();
-        templateSearchEdit = new QLineEdit();
-        templateSearchEdit->setClearButtonEnabled(true);
-        templateSearchEdit->setPlaceholderText(
-            QStringLiteral("筛选列车编号、当前站、状态或运行路线"));
-        filter->addWidget(templateSearchEdit);
+        templateIdFilterEdit = new QLineEdit();
+        templateStationFilterEdit = new QLineEdit();
+        templateRouteFilterEdit = new QLineEdit();
+        templateStatusFilterEdit = new QLineEdit();
+        templateIdFilterEdit->setPlaceholderText(
+            QStringLiteral("车次编号筛选"));
+        templateStationFilterEdit->setPlaceholderText(
+            QStringLiteral("当前站筛选"));
+        templateRouteFilterEdit->setPlaceholderText(
+            QStringLiteral("路线/经停站筛选"));
+        templateStatusFilterEdit->setPlaceholderText(
+            QStringLiteral("状态筛选（未开行/运行中/已到达）"));
+        templateIdFilterEdit->setClearButtonEnabled(true);
+        templateStationFilterEdit->setClearButtonEnabled(true);
+        templateRouteFilterEdit->setClearButtonEnabled(true);
+        templateStatusFilterEdit->setClearButtonEnabled(true);
+        QPushButton *clearTemplateFilterBtn = new QPushButton(
+            QStringLiteral("清空筛选"));
+        clearTemplateFilterBtn->setCursor(Qt::PointingHandCursor);
+        filter->addWidget(templateIdFilterEdit);
+        filter->addWidget(templateStationFilterEdit);
+        filter->addWidget(templateRouteFilterEdit);
+        filter->addWidget(templateStatusFilterEdit);
+        filter->addWidget(clearTemplateFilterBtn);
         layout->addLayout(filter);
+
+        QHBoxLayout *categoryRow = new QHBoxLayout();
+        categoryRow->addWidget(new QLabel(QStringLiteral("筛选分类:")));
+        templateTypeCombo = new QComboBox();
+        templateTypeCombo->addItem(QStringLiteral("全部类型"), QString());
+        templateTypeCombo->addItem(QStringLiteral("G 高铁"), QStringLiteral("G"));
+        templateTypeCombo->addItem(QStringLiteral("D 动车"), QStringLiteral("D"));
+        templateTypeCombo->addItem(QStringLiteral("C 城际"), QStringLiteral("C"));
+        templateTypeCombo->addItem(QStringLiteral("K 普速"), QStringLiteral("K"));
+        templateStatusCombo = new QComboBox();
+        templateStatusCombo->addItem(QStringLiteral("全部开行状态"),
+                                     QStringLiteral("all"));
+        templateStatusCombo->addItem(QStringLiteral("未开行"),
+                                     QStringLiteral("not_opened"));
+        templateStatusCombo->addItem(QStringLiteral("未发车"),
+                                     QStringLiteral("not_departed"));
+        templateStatusCombo->addItem(QStringLiteral("运行中"),
+                                     QStringLiteral("running"));
+        templateStatusCombo->addItem(QStringLiteral("已到达"),
+                                     QStringLiteral("arrived"));
+        templateFormationCombo = new QComboBox();
+        templateFormationCombo->addItem(QStringLiteral("全部编组状态"),
+                                        QStringLiteral("all"));
+        templateFormationCombo->addItem(QStringLiteral("已编组"),
+                                        QStringLiteral("formed"));
+        templateFormationCombo->addItem(QStringLiteral("未编组"),
+                                        QStringLiteral("unformed"));
+        templateSourceCombo = new QComboBox();
+        templateSourceCombo->addItem(QStringLiteral("全部来源"),
+                                     QStringLiteral("all"));
+        templateSourceCombo->addItem(QStringLiteral("每日计划"),
+                                     QStringLiteral("daily"));
+        templateSourceCombo->addItem(QStringLiteral("备用/自定义"),
+                                     QStringLiteral("other"));
+        categoryRow->addWidget(new QLabel(QStringLiteral("类型:")));
+        categoryRow->addWidget(templateTypeCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("开行:")));
+        categoryRow->addWidget(templateStatusCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("编组:")));
+        categoryRow->addWidget(templateFormationCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("来源:")));
+        categoryRow->addWidget(templateSourceCombo);
+        categoryRow->addStretch();
+        templateCountLabel = new QLabel();
+        templateCountLabel->setObjectName(QStringLiteral("muted"));
+        categoryRow->addWidget(templateCountLabel);
+        layout->addLayout(categoryRow);
         templateTable = makeTable(
             page, {"列车编号", "当前站", "状态", "运行路线（经停站）",
                    "出发", "预计到达", "编组", "乘客"});
@@ -1786,8 +1865,46 @@ AdminWindow::AdminWindow(QWidget *parent)
         buttons->addStretch();
         layout->addLayout(buttons);
         addScrollableTab(page, QStringLiteral("列车"), 720);
-        connect(templateSearchEdit, &QLineEdit::textChanged, this,
+        connect(templateIdFilterEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshTemplates(); });
+        connect(templateStationFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshTemplates(); });
+        connect(templateRouteFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshTemplates(); });
+        connect(templateStatusFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshTemplates(); });
+        connect(templateTypeCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshTemplates(); });
+        connect(templateStatusCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshTemplates(); });
+        connect(templateFormationCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshTemplates(); });
+        connect(templateSourceCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshTemplates(); });
+        connect(clearTemplateFilterBtn, &QPushButton::clicked, this,
+                [this]() {
+                    templateIdFilterEdit->clear();
+                    templateStationFilterEdit->clear();
+                    templateRouteFilterEdit->clear();
+                    templateStatusFilterEdit->clear();
+                    templateTypeCombo->blockSignals(true);
+                    templateTypeCombo->setCurrentIndex(0);
+                    templateTypeCombo->blockSignals(false);
+                    templateStatusCombo->blockSignals(true);
+                    templateStatusCombo->setCurrentIndex(0);
+                    templateStatusCombo->blockSignals(false);
+                    templateFormationCombo->blockSignals(true);
+                    templateFormationCombo->setCurrentIndex(0);
+                    templateFormationCombo->blockSignals(false);
+                    templateSourceCombo->blockSignals(true);
+                    templateSourceCombo->setCurrentIndex(0);
+                    templateSourceCombo->blockSignals(false);
+                    refreshTemplates();
+                });
         connect(newBtn, &QPushButton::clicked, this,
                 [this]() { createTemplate(); });
         connect(formationBtn, &QPushButton::clicked, this,
@@ -1802,8 +1919,7 @@ AdminWindow::AdminWindow(QWidget *parent)
                 [this](int, int) {
                     const Train *tpl = selectedTemplate();
                     if (tpl != nullptr &&
-                        seqlist_find_by_id(&state.trains, tpl->id) !=
-                            nullptr) {
+                        train_index_lookup(&state, tpl->id) != nullptr) {
                         showTemplateRoute();
                     } else {
                         runTemplateOnRoute();
@@ -1862,19 +1978,85 @@ AdminWindow::AdminWindow(QWidget *parent)
         layout->setContentsMargins(14, 12, 14, 12);
         layout->setSpacing(10);
         QHBoxLayout *filter = new QHBoxLayout();
-        routeSearchEdit = new QLineEdit();
-        routeSearchEdit->setClearButtonEnabled(true);
-        routeSearchEdit->setPlaceholderText(
-            QStringLiteral("筛选路线编号 / 名称 / 起点 / 终点 / 经停站"));
-        routeFilterCombo = new QComboBox();
-        routeFilterCombo->addItem(QStringLiteral("全部路线"));
-        routeFilterCombo->addItem(
-            QStringLiteral("非每日计划（自定义路线）"));
-        routeFilterCombo->addItem(QStringLiteral("每日计划路线"));
-        routeFilterCombo->setMinimumWidth(210);
-        filter->addWidget(routeSearchEdit, 1);
-        filter->addWidget(routeFilterCombo);
+        routeIdFilterEdit = new QLineEdit();
+        routeNameFilterEdit = new QLineEdit();
+        routeFromFilterEdit = new QLineEdit();
+        routeToFilterEdit = new QLineEdit();
+        routeStopsFilterEdit = new QLineEdit();
+        routeIdFilterEdit->setPlaceholderText(
+            QStringLiteral("路线编号筛选"));
+        routeNameFilterEdit->setPlaceholderText(
+            QStringLiteral("路线名称筛选"));
+        routeFromFilterEdit->setPlaceholderText(
+            QStringLiteral("起点筛选"));
+        routeToFilterEdit->setPlaceholderText(
+            QStringLiteral("终点筛选"));
+        routeStopsFilterEdit->setPlaceholderText(
+            QStringLiteral("经停站筛选"));
+        routeIdFilterEdit->setClearButtonEnabled(true);
+        routeNameFilterEdit->setClearButtonEnabled(true);
+        routeFromFilterEdit->setClearButtonEnabled(true);
+        routeToFilterEdit->setClearButtonEnabled(true);
+        routeStopsFilterEdit->setClearButtonEnabled(true);
+        QPushButton *clearRouteFilterBtn = new QPushButton(
+            QStringLiteral("清空筛选"));
+        clearRouteFilterBtn->setCursor(Qt::PointingHandCursor);
+        filter->addWidget(routeIdFilterEdit);
+        filter->addWidget(routeNameFilterEdit);
+        filter->addWidget(routeFromFilterEdit);
+        filter->addWidget(routeToFilterEdit);
+        filter->addWidget(routeStopsFilterEdit);
+        filter->addWidget(clearRouteFilterBtn);
         layout->addLayout(filter);
+
+        QHBoxLayout *categoryRow = new QHBoxLayout();
+        categoryRow->addWidget(new QLabel(QStringLiteral("筛选分类:")));
+        routeFilterCombo = new QComboBox();
+        routeFilterCombo->addItem(QStringLiteral("全部类型"),
+                                  QStringLiteral("all"));
+        routeFilterCombo->addItem(QStringLiteral("每日计划"),
+                                  QStringLiteral("daily"));
+        routeFilterCombo->addItem(QStringLiteral("非每日自定义"),
+                                  QStringLiteral("custom"));
+        routeStatusCombo = new QComboBox();
+        routeStatusCombo->addItem(QStringLiteral("全部运行状态"),
+                                  QStringLiteral("all"));
+        routeStatusCombo->addItem(QStringLiteral("已开行"),
+                                  QStringLiteral("used"));
+        routeStatusCombo->addItem(QStringLiteral("未开行"),
+                                  QStringLiteral("unused"));
+        routeStatusCombo->addItem(QStringLiteral("空路线"),
+                                  QStringLiteral("empty"));
+        routeFromGradeCombo = new QComboBox();
+        routeFromGradeCombo->addItem(QStringLiteral("全部起点等级"),
+                                     QStringLiteral("all"));
+        routeFromGradeCombo->addItem(QStringLiteral("特等站"),
+                                     QStringLiteral("特等站"));
+        routeFromGradeCombo->addItem(QStringLiteral("一等站"),
+                                     QStringLiteral("一等站"));
+        routeToGradeCombo = new QComboBox();
+        routeToGradeCombo->addItem(QStringLiteral("全部终点等级"),
+                                   QStringLiteral("all"));
+        routeToGradeCombo->addItem(QStringLiteral("特等站"),
+                                   QStringLiteral("特等站"));
+        routeToGradeCombo->addItem(QStringLiteral("一等站"),
+                                   QStringLiteral("一等站"));
+        categoryRow->addWidget(new QLabel(QStringLiteral("类型:")));
+        categoryRow->addWidget(routeFilterCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("状态:")));
+        categoryRow->addWidget(routeStatusCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("起点:")));
+        categoryRow->addWidget(routeFromGradeCombo);
+        categoryRow->addSpacing(8);
+        categoryRow->addWidget(new QLabel(QStringLiteral("终点:")));
+        categoryRow->addWidget(routeToGradeCombo);
+        categoryRow->addStretch();
+        routeCountLabel = new QLabel();
+        routeCountLabel->setObjectName(QStringLiteral("muted"));
+        categoryRow->addWidget(routeCountLabel);
+        layout->addLayout(categoryRow);
         routeTable = makeTable(
             page, {"路线编号", "路线名称", "类型", "起点", "终点",
                    "经停", "默认发车", "列车", "经停站"});
@@ -1900,11 +2082,49 @@ AdminWindow::AdminWindow(QWidget *parent)
         buttons->addStretch();
         layout->addLayout(buttons);
         addScrollableTab(page, QStringLiteral("路线"), 700);
-        connect(routeSearchEdit, &QLineEdit::textChanged, this,
+        connect(routeIdFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshRoutes(); });
+        connect(routeNameFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshRoutes(); });
+        connect(routeFromFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshRoutes(); });
+        connect(routeToFilterEdit, &QLineEdit::textChanged, this,
+                [this](const QString &) { refreshRoutes(); });
+        connect(routeStopsFilterEdit, &QLineEdit::textChanged, this,
                 [this](const QString &) { refreshRoutes(); });
         connect(routeFilterCombo,
                 QOverload<int>::of(&QComboBox::currentIndexChanged), this,
                 [this](int) { refreshRoutes(); });
+        connect(routeStatusCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshRoutes(); });
+        connect(routeFromGradeCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshRoutes(); });
+        connect(routeToGradeCombo,
+                QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { refreshRoutes(); });
+        connect(clearRouteFilterBtn, &QPushButton::clicked, this,
+                [this]() {
+                    routeIdFilterEdit->clear();
+                    routeNameFilterEdit->clear();
+                    routeFromFilterEdit->clear();
+                    routeToFilterEdit->clear();
+                    routeStopsFilterEdit->clear();
+                    routeFilterCombo->blockSignals(true);
+                    routeFilterCombo->setCurrentIndex(0);
+                    routeFilterCombo->blockSignals(false);
+                    routeStatusCombo->blockSignals(true);
+                    routeStatusCombo->setCurrentIndex(0);
+                    routeStatusCombo->blockSignals(false);
+                    routeFromGradeCombo->blockSignals(true);
+                    routeFromGradeCombo->setCurrentIndex(0);
+                    routeFromGradeCombo->blockSignals(false);
+                    routeToGradeCombo->blockSignals(true);
+                    routeToGradeCombo->setCurrentIndex(0);
+                    routeToGradeCombo->blockSignals(false);
+                    refreshRoutes();
+                });
         connect(newRouteBtn, &QPushButton::clicked, this,
                 [this]() { createRoute(); });
         connect(dispatchBtn, &QPushButton::clicked, this,
@@ -1961,7 +2181,7 @@ AdminWindow::AdminWindow(QWidget *parent)
                 return;
             }
             const Train *train =
-                seqlist_find_by_id(&state.trains, clicked->id);
+                train_index_lookup(&state, clicked->id);
 
             if (train != nullptr) {
                 RouteDialog dialog(this, &state, train);
@@ -2205,10 +2425,14 @@ void AdminWindow::refreshHeader()
         updatingDate = false;
     }
     if (heroSub != nullptr) {
+        int plan_day = date_plan_day(state.current_date);
+
         heroSub->setText(
-            QStringLiteral("%1 · %2")
+            QStringLiteral("%1 · %2 · %3")
                 .arg(editable ? QStringLiteral("可编辑日期")
                               : QStringLiteral("只读日期（历史记录）"))
+                .arg(plan_day == 1 ? QStringLiteral("B日")
+                                   : QStringLiteral("A日"))
                 .arg(qs(state.today)));
     }
     if (summaryLabel != nullptr) {
@@ -2346,7 +2570,29 @@ void AdminWindow::refreshTrains()
 
 void AdminWindow::refreshTemplates()
 {
-    QString search = templateSearchEdit->text().trimmed();
+    QString idFilter = templateIdFilterEdit->text().trimmed();
+    QString stationFilter =
+        templateStationFilterEdit->text().trimmed();
+    QString routeFilter = templateRouteFilterEdit->text().trimmed();
+    QString statusFilterText =
+        templateStatusFilterEdit->text().trimmed();
+    QString typeFilter =
+        templateTypeCombo != nullptr
+            ? templateTypeCombo->currentData().toString()
+            : QString();
+    QString statusFilter =
+        templateStatusCombo != nullptr
+            ? templateStatusCombo->currentData().toString()
+            : QStringLiteral("all");
+    QString formationFilter =
+        templateFormationCombo != nullptr
+            ? templateFormationCombo->currentData().toString()
+            : QStringLiteral("all");
+    QString sourceFilter =
+        templateSourceCombo != nullptr
+            ? templateSourceCombo->currentData().toString()
+            : QStringLiteral("all");
+    int shownCount = 0;
     std::vector<int> rows;
 
     templateIndices.clear();
@@ -2354,8 +2600,7 @@ void AdminWindow::refreshTemplates()
     for (int i = 0; i < state.templates.length; ++i) {
         const Train *t = &state.templates.data[i];
         const Train *created =
-            seqlist_find_by_id(const_cast<SeqList *>(&state.trains),
-                               t->id);
+            train_index_lookup(&state, t->id);
         const DailyPlanService *plan = nullptr;
         QString routeFull;
         QString routeShort;
@@ -2369,9 +2614,21 @@ void AdminWindow::refreshTemplates()
         QColor bg;
 
         for (int p = 0; p < state.daily_plan.length; ++p) {
-            if (strcmp(state.daily_plan.data[p].id, t->id) == 0) {
+            char expected_id[16];
+
+            if (daily_plan_expected_train(&state, p, state.current_date,
+                                          expected_id) == 0 &&
+                strcmp(expected_id, t->id) == 0) {
                 plan = &state.daily_plan.data[p];
                 break;
+            }
+        }
+        if (plan == nullptr) {
+            for (int p = 0; p < state.daily_plan.length; ++p) {
+                if (strcmp(state.daily_plan.data[p].id, t->id) == 0) {
+                    plan = &state.daily_plan.data[p];
+                    break;
+                }
             }
         }
         if (created != nullptr) {
@@ -2448,7 +2705,15 @@ void AdminWindow::refreshTemplates()
                 bg = QColor("#fff8e1");
             }
         } else {
-            current = qs(t->current_station);
+            char effective_station[32];
+
+            if (daily_template_station(&state, t->id,
+                                       state.current_date,
+                                       effective_station) == 0) {
+                current = qs(effective_station);
+            } else {
+                current = qs(t->current_station);
+            }
             statusText = QStringLiteral("未开行");
             if (plan != nullptr) {
                 QStringList parts;
@@ -2492,14 +2757,64 @@ void AdminWindow::refreshTemplates()
                 }
             }
         }
-        if (!search.isEmpty() &&
-            !qs(t->id).contains(search, Qt::CaseInsensitive) &&
-            !current.contains(search, Qt::CaseInsensitive) &&
-            !statusText.contains(search, Qt::CaseInsensitive) &&
-            !routeFull.contains(search, Qt::CaseInsensitive)) {
+        if (!typeFilter.isEmpty() && t->id[0] != typeFilter[0]) {
+            continue;
+        }
+        if (statusFilter == QStringLiteral("not_opened")) {
+            if (created != nullptr) {
+                continue;
+            }
+        } else if (statusFilter == QStringLiteral("not_departed")) {
+            if (created == nullptr || statusCode != 0) {
+                continue;
+            }
+        } else if (statusFilter == QStringLiteral("running")) {
+            if (created == nullptr || statusCode != 1) {
+                continue;
+            }
+        } else if (statusFilter == QStringLiteral("arrived")) {
+            if (created == nullptr || statusCode != 2) {
+                continue;
+            }
+        }
+        {
+            bool hasFormation = trainHasFormation(&state, t->id);
+
+            if (formationFilter == QStringLiteral("formed") &&
+                !hasFormation) {
+                continue;
+            }
+            if (formationFilter == QStringLiteral("unformed") &&
+                hasFormation) {
+                continue;
+            }
+        }
+        if (sourceFilter == QStringLiteral("daily") && plan == nullptr) {
+            continue;
+        }
+        if (sourceFilter == QStringLiteral("other") && plan != nullptr) {
+            continue;
+        }
+        if (!idFilter.isEmpty() &&
+            !qs(t->id).contains(idFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!stationFilter.isEmpty() &&
+            !current.contains(stationFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!routeFilter.isEmpty() &&
+            !routeFull.contains(routeFilter, Qt::CaseInsensitive) &&
+            !routeShort.contains(routeFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!statusFilterText.isEmpty() &&
+            !statusText.contains(statusFilterText,
+                                 Qt::CaseInsensitive)) {
             continue;
         }
         rows.push_back(i);
+        ++shownCount;
         int r = templateTable->rowCount();
 
         templateTable->insertRow(r);
@@ -2533,6 +2848,12 @@ void AdminWindow::refreshTemplates()
     }
     templateTable->resizeColumnsToContents();
     templateTable->setColumnWidth(3, 430);
+    if (templateCountLabel != nullptr) {
+        templateCountLabel->setText(
+            QStringLiteral("筛选结果：%1 / %2 列")
+                .arg(shownCount)
+                .arg(state.templates.length));
+    }
 }
 
 
@@ -2570,8 +2891,7 @@ void AdminWindow::createTemplate()
         if (dialog.exec() == QDialog::Accepted && dialog.created) {
             refreshAll();
             const Train *created =
-                seqlist_find_by_id(&state.trains,
-                                   id.toUtf8().constData());
+                train_index_lookup(&state, id.toUtf8().constData());
 
             if (created != nullptr) {
                 showMessage(
@@ -2596,14 +2916,21 @@ void AdminWindow::runTemplateOnRoute()
         showMessage(QStringLiteral("当前日期只读，无法发车"), true);
         return;
     }
-    if (seqlist_find_by_id(&state.trains, tpl->id) != nullptr) {
+    if (train_index_lookup(&state, tpl->id) != nullptr) {
         showMessage(QStringLiteral("列车 %1 今日已开行")
                         .arg(qs(tpl->id)),
                     true);
         return;
     }
     std::string trainId = tpl->id;
-    std::string currentStation = tpl->current_station;
+    char effective_station[32];
+
+    if (daily_template_station(&state, tpl->id, state.current_date,
+                               effective_station) != 0) {
+        snprintf(effective_station, sizeof(effective_station), "%s",
+                 tpl->current_station);
+    }
+    std::string currentStation = effective_station ? effective_station : "";
     if (!trainHasFormation(&state, trainId.c_str())) {
         if (QMessageBox::question(
                 this, QStringLiteral("尚未编组"),
@@ -2622,7 +2949,7 @@ void AdminWindow::runTemplateOnRoute()
     if (dialog.exec() == QDialog::Accepted && dialog.created) {
         refreshAll();
         const Train *created =
-            seqlist_find_by_id(&state.trains, trainId.c_str());
+            train_index_lookup(&state, trainId.c_str());
 
         if (created != nullptr) {
             showMessage(
@@ -2643,7 +2970,7 @@ void AdminWindow::deleteTemplate()
         return;
     }
     std::string id = tpl->id;
-    bool hasTrain = seqlist_find_by_id(&state.trains, tpl->id) != nullptr;
+    bool hasTrain = train_index_lookup(&state, tpl->id) != nullptr;
     QString text =
         hasTrain
             ? QStringLiteral("列车 %1 今日已开行，删除将同时删除今日车次、"
@@ -2674,7 +3001,7 @@ void AdminWindow::showTemplateRoute()
         return;
     }
     const Train *created =
-        seqlist_find_by_id(&state.trains, tpl->id);
+        train_index_lookup(&state, tpl->id);
 
     if (created != nullptr) {
         RouteDialog dialog(this, &state, created);
@@ -2722,14 +3049,31 @@ void AdminWindow::showTemplateRoute()
 
 void AdminWindow::refreshRoutes()
 {
-    if (routeTable == nullptr || routeSearchEdit == nullptr ||
+    if (routeTable == nullptr || routeIdFilterEdit == nullptr ||
         routeFilterCombo == nullptr) {
         return;
     }
-    QString search = routeSearchEdit->text().trimmed();
-    int filterMode = routeFilterCombo->currentIndex(); /* 0 全部 1 非每日 2 每日 */
+    QString idFilter = routeIdFilterEdit->text().trimmed();
+    QString nameFilter = routeNameFilterEdit->text().trimmed();
+    QString fromFilter = routeFromFilterEdit->text().trimmed();
+    QString toFilter = routeToFilterEdit->text().trimmed();
+    QString stopsFilter = routeStopsFilterEdit->text().trimmed();
+    QString typeFilter = routeFilterCombo->currentData().toString();
+    QString statusFilter =
+        routeStatusCombo != nullptr
+            ? routeStatusCombo->currentData().toString()
+            : QStringLiteral("all");
+    QString fromGradeFilter =
+        routeFromGradeCombo != nullptr
+            ? routeFromGradeCombo->currentData().toString()
+            : QStringLiteral("all");
+    QString toGradeFilter =
+        routeToGradeCombo != nullptr
+            ? routeToGradeCombo->currentData().toString()
+            : QStringLiteral("all");
     int keepRow = routeTable->currentRow();
     int keepIdx = -1;
+    int shownCount = 0;
 
     if (keepRow >= 0 && keepRow < routeIndices.size()) {
         keepIdx = routeIndices[keepRow];
@@ -2745,10 +3089,20 @@ void AdminWindow::refreshRoutes()
         QString typeText;
         QColor bg;
 
-        if (filterMode == 1 && route->is_daily != 0) {
+        if (typeFilter == QStringLiteral("daily") &&
+            route->is_daily == 0) {
             continue;
         }
-        if (filterMode == 2 && route->is_daily == 0) {
+        if (typeFilter == QStringLiteral("custom") &&
+            route->is_daily != 0) {
+            continue;
+        }
+        if (fromGradeFilter != QStringLiteral("all") &&
+            stationGrade(&state, route->from) != fromGradeFilter) {
+            continue;
+        }
+        if (toGradeFilter != QStringLiteral("all") &&
+            stationGrade(&state, route->to) != toGradeFilter) {
             continue;
         }
         for (int k = 0; k < route->stop_count; ++k) {
@@ -2759,12 +3113,24 @@ void AdminWindow::refreshRoutes()
             stopsJoined = QStringLiteral("%1 → %2")
                               .arg(qs(route->from), qs(route->to));
         }
-        if (!search.isEmpty() &&
-            !qs(route->id).contains(search, Qt::CaseInsensitive) &&
-            !qs(route->name).contains(search, Qt::CaseInsensitive) &&
-            !qs(route->from).contains(search, Qt::CaseInsensitive) &&
-            !qs(route->to).contains(search, Qt::CaseInsensitive) &&
-            !stopsJoined.contains(search, Qt::CaseInsensitive)) {
+        if (!idFilter.isEmpty() &&
+            !qs(route->id).contains(idFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!nameFilter.isEmpty() &&
+            !qs(route->name).contains(nameFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!fromFilter.isEmpty() &&
+            !qs(route->from).contains(fromFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!toFilter.isEmpty() &&
+            !qs(route->to).contains(toFilter, Qt::CaseInsensitive)) {
+            continue;
+        }
+        if (!stopsFilter.isEmpty() &&
+            !stopsJoined.contains(stopsFilter, Qt::CaseInsensitive)) {
             continue;
         }
         for (int t = 0; t < state.trains.length; ++t) {
@@ -2799,7 +3165,23 @@ void AdminWindow::refreshRoutes()
                 bg = QColor("#f0fdf4");
             }
         }
+        if (statusFilter == QStringLiteral("used") &&
+            trainIds.isEmpty()) {
+            continue;
+        }
+        if (statusFilter == QStringLiteral("unused")) {
+            if (route->is_daily == 0 || !trainIds.isEmpty()) {
+                continue;
+            }
+        }
+        if (statusFilter == QStringLiteral("empty")) {
+            if (route->is_daily != 0 || !trainIds.isEmpty()) {
+                continue;
+            }
+        }
         int r = routeTable->rowCount();
+
+        ++shownCount;
 
         routeTable->insertRow(r);
         routeIndices.push_back(i);
@@ -2842,6 +3224,12 @@ void AdminWindow::refreshRoutes()
     }
     routeTable->resizeColumnsToContents();
     routeTable->setColumnWidth(8, 360);
+    if (routeCountLabel != nullptr) {
+        routeCountLabel->setText(
+            QStringLiteral("筛选结果：%1 / %2 条")
+                .arg(shownCount)
+                .arg(state.routes.length));
+    }
     for (int r = 0; r < routeIndices.size(); ++r) {
         if (routeIndices[r] == keepIdx) {
             routeTable->selectRow(r);
@@ -2962,18 +3350,24 @@ void AdminWindow::dispatchRoute()
 
     for (int i = 0; i < state.templates.length; ++i) {
         const Train *t = &state.templates.data[i];
+        char effective_station[32];
 
-        if (strcmp(t->current_station, route->from) != 0) {
+        if (daily_template_station(&state, t->id, state.current_date,
+                                   effective_station) != 0) {
+            snprintf(effective_station, sizeof(effective_station), "%s",
+                     t->current_station);
+        }
+        if (strcmp(effective_station, route->from) != 0) {
             continue;
         }
-        if (seqlist_find_by_id(&state.trains, t->id) != nullptr) {
+        if (train_index_lookup(&state, t->id) != nullptr) {
             continue;
         }
         if (!trainHasFormation(&state, t->id)) {
             continue;
         }
         candidates << QStringLiteral("%1（当前站 %2，已编组）")
-                          .arg(qs(t->id), qs(t->current_station));
+                          .arg(qs(t->id), qs(effective_station));
         ids.push_back(qs(t->id));
     }
     candidates << newTrainOption;
@@ -3061,7 +3455,7 @@ void AdminWindow::dispatchRoute()
     }
     refreshAll();
     const Train *created =
-        seqlist_find_by_id(&state.trains, trainId.toUtf8().constData());
+        train_index_lookup(&state, trainId.toUtf8().constData());
 
     if (created != nullptr) {
         showMessage(
@@ -3266,7 +3660,7 @@ void AdminWindow::refreshPassengers()
     for (int i = 0; i < state.group_count; ++i) {
         const char *trainId = state.groups[i].train_id;
         const Train *train =
-            seqlist_find_by_id(&state.trains, trainId);
+            train_index_lookup(&state, trainId);
 
         if (train == nullptr) {
             continue;
@@ -3505,12 +3899,19 @@ void AdminWindow::createGroup()
             continue;
         }
         bool isToday =
-            seqlist_find_by_id(&state.trains, tpl->id) != nullptr;
+            train_index_lookup(&state, tpl->id) != nullptr;
+        char effective_station[32];
+
+        if (daily_template_station(&state, tpl->id, state.current_date,
+                                   effective_station) != 0) {
+            snprintf(effective_station, sizeof(effective_station), "%s",
+                     tpl->current_station);
+        }
         candidates << QStringLiteral("%1（%2，当前站 %3，未编组）")
                           .arg(qs(tpl->id),
                                isToday ? QStringLiteral("今日车次")
                                        : QStringLiteral("列车模板"),
-                               qs(tpl->current_station));
+                               qs(effective_station));
         ids.push_back(qs(tpl->id));
     }
     for (int i = 0; i < state.trains.length; ++i) {

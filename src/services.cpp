@@ -425,18 +425,125 @@ static int train_matches_daily_route(const Train *train,
     return 1;
 }
 
-// 列车模板是否位于指定出发站且今日尚未被占用。
+// 查找一条每日计划路线的同区间反向计划路线下标，找不到返回 -1。
+static int daily_plan_pair_index(const RailsysState *state,
+                                 int plan_index)
+{
+    const DailyPlanService *plan;
+    int i;
+
+    if (state == nullptr || plan_index < 0 ||
+        plan_index >= state->daily_plan.length) {
+        return -1;
+    }
+    plan = &state->daily_plan.data[plan_index];
+    for (i = 0; i < state->daily_plan.length; ++i) {
+        const DailyPlanService *other = &state->daily_plan.data[i];
+
+        if (i == plan_index) {
+            continue;
+        }
+        if (strcmp(other->from, plan->to) == 0 &&
+            strcmp(other->to, plan->from) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// 某条每日计划路线在指定日期应执行的基础列车编号。
+int daily_plan_expected_train(const RailsysState *state, int plan_index,
+                              const char *date, char out_id[16])
+{
+    const DailyPlanService *plan;
+    int day;
+
+    if (state == nullptr || out_id == nullptr || plan_index < 0 ||
+        plan_index >= state->daily_plan.length) {
+        return -1;
+    }
+    day = date_plan_day(date);
+    if (day < 0) {
+        day = 0;
+    }
+    plan = &state->daily_plan.data[plan_index];
+    if (day == 1) {
+        int pair = daily_plan_pair_index(state, plan_index);
+
+        if (pair >= 0) {
+            snprintf(out_id, 16, "%s", state->daily_plan.data[pair].id);
+            return 0;
+        }
+    }
+    snprintf(out_id, 16, "%s", plan->id);
+    return 0;
+}
+
+// 某些列车模板在 A/B 日交替运行时的实际当前站。
+int daily_template_station(const RailsysState *state, const char *train_id,
+                           const char *date, char out_station[32])
+{
+    const Train *tpl;
+    int day;
+    int i;
+
+    if (state == nullptr || train_id == nullptr ||
+        out_station == nullptr) {
+        return -1;
+    }
+    tpl = seqlist_find_by_id((SeqList *)&state->templates, train_id);
+    if (tpl == nullptr) {
+        return -1;
+    }
+    snprintf(out_station, 32, "%s", tpl->current_station);
+    day = date_plan_day(date);
+    if (day < 0) {
+        day = 0;
+    }
+    if (day == 1) {
+        for (i = 0; i < state->daily_plan.length; ++i) {
+            const DailyPlanService *plan = &state->daily_plan.data[i];
+
+            if (strcmp(plan->id, train_id) == 0) {
+                if (plan->to[0] != '\0') {
+                    snprintf(out_station, 32, "%s", plan->to);
+                }
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+// 判断模板编号是否为每日计划中的基础列车。
+static int is_daily_plan_train(const RailsysState *state, const char *id)
+{
+    int i;
+
+    for (i = 0; i < state->daily_plan.length; ++i) {
+        if (strcmp(state->daily_plan.data[i].id, id) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 列车模板在某日期是否位于指定出发站且尚未被占用。
 static int template_available_for_route(const RailsysState *state,
                                         const char *template_id,
-                                        const char *from)
+                                        const char *from,
+                                        const char *date)
 {
-    const Train *tpl =
-        seqlist_find_by_id((SeqList *)&state->templates, template_id);
+    char station[32];
 
-    if (tpl == nullptr) {
+    if (seqlist_find_by_id((SeqList *)&state->templates, template_id) ==
+        nullptr) {
         return 0;
     }
-    if (strcmp(tpl->current_station, from) != 0) {
+    if (daily_template_station(state, template_id, date, station) != 0) {
+        return 0;
+    }
+    if (strcmp(station, from) != 0) {
         return 0;
     }
     if (train_index_lookup(state, template_id) != nullptr) {
@@ -445,30 +552,39 @@ static int template_available_for_route(const RailsysState *state,
     return 1;
 }
 
-// 为一条每日计划路线选择可用列车：
-// 1) 优先路线默认编号的列车模板；
-// 2) 其次同字头（同编组类型）且当前站等于出发站的列车；
-// 3) 最后任意当前站等于出发站且未占用的列车。
+// 为一条每日计划路线选择在该日期可执行的列车：
+// 1) 优先 A/B 日对应的基础列车（A 日 plan.id，B 日同区间对向列车）；
+// 2) 同字头空闲备用列车（非每日计划模板）；
+// 3) 同字头空闲列车；
+// 4) 任意空闲备用列车；
+// 5) 任意位于出发站且未占用的列车。
 static int choose_template_for_route(const RailsysState *state,
                                      const DailyPlanService *plan,
+                                     int plan_index,
                                      int require_formation,
+                                     const char *date,
                                      char out_id[16])
 {
+    char expected[16];
     int i;
 
-    if (template_available_for_route(state, plan->id, plan->from) &&
+    if (daily_plan_expected_train(state, plan_index, date, expected) ==
+            0 &&
+        template_available_for_route(state, expected, plan->from, date) &&
         (require_formation == 0 ||
-         train_has_formation(state, plan->id))) {
-        snprintf(out_id, 16, "%s", plan->id);
+         train_has_formation(state, expected))) {
+        snprintf(out_id, 16, "%s", expected);
         return 1;
     }
     for (i = 0; i < state->templates.length; ++i) {
         const Train *tpl = &state->templates.data[i];
 
-        if (tpl->id[0] != plan->id[0]) {
+        if (tpl->id[0] != plan->id[0] ||
+            is_daily_plan_train(state, tpl->id)) {
             continue;
         }
-        if (template_available_for_route(state, tpl->id, plan->from) &&
+        if (template_available_for_route(state, tpl->id, plan->from,
+                                         date) &&
             (require_formation == 0 ||
              train_has_formation(state, tpl->id))) {
             snprintf(out_id, 16, "%s", tpl->id);
@@ -478,7 +594,36 @@ static int choose_template_for_route(const RailsysState *state,
     for (i = 0; i < state->templates.length; ++i) {
         const Train *tpl = &state->templates.data[i];
 
-        if (template_available_for_route(state, tpl->id, plan->from) &&
+        if (tpl->id[0] != plan->id[0]) {
+            continue;
+        }
+        if (template_available_for_route(state, tpl->id, plan->from,
+                                         date) &&
+            (require_formation == 0 ||
+             train_has_formation(state, tpl->id))) {
+            snprintf(out_id, 16, "%s", tpl->id);
+            return 1;
+        }
+    }
+    for (i = 0; i < state->templates.length; ++i) {
+        const Train *tpl = &state->templates.data[i];
+
+        if (is_daily_plan_train(state, tpl->id)) {
+            continue;
+        }
+        if (template_available_for_route(state, tpl->id, plan->from,
+                                         date) &&
+            (require_formation == 0 ||
+             train_has_formation(state, tpl->id))) {
+            snprintf(out_id, 16, "%s", tpl->id);
+            return 1;
+        }
+    }
+    for (i = 0; i < state->templates.length; ++i) {
+        const Train *tpl = &state->templates.data[i];
+
+        if (template_available_for_route(state, tpl->id, plan->from,
+                                         date) &&
             (require_formation == 0 ||
              train_has_formation(state, tpl->id))) {
             snprintf(out_id, 16, "%s", tpl->id);
@@ -581,9 +726,9 @@ static int dispatch_daily_routes(RailsysState *state, int *created,
             ++skip;
             continue;
         }
-        if (!choose_template_for_route(state, plan,
-                                       auto_create_formation == 0 ? 1 : 0,
-                                       chosen)) {
+        if (!choose_template_for_route(
+                state, plan, i, auto_create_formation == 0 ? 1 : 0,
+                state->current_date, chosen)) {
             ++miss;
             continue;
         }
@@ -1925,11 +2070,21 @@ int service_create_train_on_route(RailsysState *state,
         railsys_error_set(error, "该列车今日已开行: %s", train_id);
         return -1;
     }
-    if (strcmp(tpl->current_station, plan->from) != 0) {
-        railsys_error_set(error,
-                          "当前站（%s）与出发站（%s）不同，无法发车",
-                          tpl->current_station, plan->from);
-        return -1;
+    {
+        char actual_station[32];
+
+        if (daily_template_station(state, train_id,
+                                   state->current_date,
+                                   actual_station) != 0) {
+            snprintf(actual_station, sizeof(actual_station), "%s",
+                     tpl->current_station);
+        }
+        if (strcmp(actual_station, plan->from) != 0) {
+            railsys_error_set(error,
+                              "当前站（%s）与出发站（%s）不同，无法发车",
+                              actual_station, plan->from);
+            return -1;
+        }
     }
     if (!train_has_formation(state, train_id)) {
         railsys_error_set(
@@ -2031,11 +2186,21 @@ int service_create_train_on_route_def(RailsysState *state,
         railsys_error_set(error, "该列车今日已开行: %s", train_id);
         return -1;
     }
-    if (strcmp(tpl->current_station, route->from) != 0) {
-        railsys_error_set(error,
-                          "当前站（%s）与出发站（%s）不同，无法发车",
-                          tpl->current_station, route->from);
-        return -1;
+    {
+        char actual_station[32];
+
+        if (daily_template_station(state, train_id,
+                                   state->current_date,
+                                   actual_station) != 0) {
+            snprintf(actual_station, sizeof(actual_station), "%s",
+                     tpl->current_station);
+        }
+        if (strcmp(actual_station, route->from) != 0) {
+            railsys_error_set(error,
+                              "当前站（%s）与出发站（%s）不同，无法发车",
+                              actual_station, route->from);
+            return -1;
+        }
     }
     if (!train_has_formation(state, train_id)) {
         railsys_error_set(
@@ -2797,11 +2962,22 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
             railsys_error_set(error, "请选择现有列车: %s", target_id);
             return -1;
         }
-        if (strcmp(tpl->current_station, old_from) != 0) {
-            railsys_error_set(
-                error, "列车当前站（%s）与车次出发站（%s）不一致，无法发车",
-                tpl->current_station, old_from);
-            return -1;
+        {
+            char actual_station[32];
+
+            if (daily_template_station(state, target_id,
+                                       state->current_date,
+                                       actual_station) != 0) {
+                snprintf(actual_station, sizeof(actual_station), "%s",
+                         tpl->current_station);
+            }
+            if (strcmp(actual_station, old_from) != 0) {
+                railsys_error_set(
+                    error,
+                    "列车当前站（%s）与车次出发站（%s）不一致，无法发车",
+                    actual_station, old_from);
+                return -1;
+            }
         }
         if (train_index_lookup(state, target_id) != nullptr) {
             railsys_error_set(error, "该列车今日已开行: %s", target_id);

@@ -163,6 +163,26 @@ int date_compare(const char *left, const char *right)
     return strcmp(left, right);
 }
 
+// 日常计划 A/B 日：以 2026-12-30 为 A 日，按日期序号奇偶交替。
+int date_plan_day(const char *date)
+{
+    int year;
+    int month;
+    int day;
+    long long ordinal;
+    int parity;
+
+    if (parse_date(date, &year, &month, &day) != 0) {
+        return -1;
+    }
+    ordinal = days_from_civil(year, month, day);
+    parity = (int)((ordinal + 1) % 2);
+    if (parity < 0) {
+        parity += 2;
+    }
+    return parity;
+}
+
 // 判断日期是否在可查看窗口 today-7 .. today+15。
 int date_can_view(const char *date, const char *today)
 {

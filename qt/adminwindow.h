@@ -46,13 +46,29 @@ private:
 
     // 列车
     QTableWidget *templateTable = nullptr;
-    QLineEdit *templateSearchEdit = nullptr;
+    QLineEdit *templateIdFilterEdit = nullptr;
+    QLineEdit *templateStationFilterEdit = nullptr;
+    QLineEdit *templateStatusFilterEdit = nullptr;
+    QLineEdit *templateRouteFilterEdit = nullptr;
+    QComboBox *templateTypeCombo = nullptr;
+    QComboBox *templateStatusCombo = nullptr;
+    QComboBox *templateFormationCombo = nullptr;
+    QComboBox *templateSourceCombo = nullptr;
+    QLabel *templateCountLabel = nullptr;
     QVector<int> templateIndices;
 
     // 路线
     QTableWidget *routeTable = nullptr;
-    QLineEdit *routeSearchEdit = nullptr;
+    QLineEdit *routeIdFilterEdit = nullptr;
+    QLineEdit *routeNameFilterEdit = nullptr;
+    QLineEdit *routeFromFilterEdit = nullptr;
+    QLineEdit *routeToFilterEdit = nullptr;
+    QLineEdit *routeStopsFilterEdit = nullptr;
     QComboBox *routeFilterCombo = nullptr;
+    QComboBox *routeStatusCombo = nullptr;
+    QComboBox *routeFromGradeCombo = nullptr;
+    QComboBox *routeToGradeCombo = nullptr;
+    QLabel *routeCountLabel = nullptr;
     QVector<int> routeIndices;
 
     // 运行图

@@ -478,6 +478,86 @@ static void test_btree_persistence(void)
     btree_destroy(&tree);
 }
 
+// 测试日常计划 A/B 日交替：两列列车交换区间双向路线与有效当前站。
+static void test_daily_plan_helpers(void)
+{
+    RailsysState state;
+    Train t;
+    DailyPlanService plan;
+    char out_id[16];
+    char out_station[32];
+
+    railsys_state_init(&state);
+
+    memset(&t, 0, sizeof(t));
+    snprintf(t.id, sizeof(t.id), "%s", "G1001");
+    snprintf(t.current_station, sizeof(t.current_station), "%s", "北京南");
+    CHECK(seqlist_add(&state.templates, &t) == 0);
+    memset(&t, 0, sizeof(t));
+    snprintf(t.id, sizeof(t.id), "%s", "G1002");
+    snprintf(t.current_station, sizeof(t.current_station), "%s", "上海虹桥");
+    CHECK(seqlist_add(&state.templates, &t) == 0);
+    memset(&t, 0, sizeof(t));
+    snprintf(t.id, sizeof(t.id), "%s", "G9501");
+    snprintf(t.current_station, sizeof(t.current_station), "%s", "北京南");
+    CHECK(seqlist_add(&state.templates, &t) == 0);
+
+    memset(&plan, 0, sizeof(plan));
+    snprintf(plan.id, sizeof(plan.id), "%s", "G1001");
+    snprintf(plan.from, sizeof(plan.from), "%s", "北京南");
+    snprintf(plan.to, sizeof(plan.to), "%s", "上海虹桥");
+    snprintf(plan.depart, sizeof(plan.depart), "%s", "06:00");
+    plan.stop_count = 2;
+    snprintf(plan.stops[0], sizeof(plan.stops[0]), "%s", "北京南");
+    snprintf(plan.stops[1], sizeof(plan.stops[1]), "%s", "上海虹桥");
+    state.daily_plan.data[0] = plan;
+    memset(&plan, 0, sizeof(plan));
+    snprintf(plan.id, sizeof(plan.id), "%s", "G1002");
+    snprintf(plan.from, sizeof(plan.from), "%s", "上海虹桥");
+    snprintf(plan.to, sizeof(plan.to), "%s", "北京南");
+    snprintf(plan.depart, sizeof(plan.depart), "%s", "06:17");
+    plan.stop_count = 2;
+    snprintf(plan.stops[0], sizeof(plan.stops[0]), "%s", "上海虹桥");
+    snprintf(plan.stops[1], sizeof(plan.stops[1]), "%s", "北京南");
+    state.daily_plan.data[1] = plan;
+    state.daily_plan.length = 2;
+
+    /* A 日：默认方向 */
+    CHECK(daily_plan_expected_train(&state, 0, "2026-12-30", out_id) == 0);
+    CHECK(strcmp(out_id, "G1001") == 0);
+    CHECK(daily_plan_expected_train(&state, 1, "2026-12-30", out_id) == 0);
+    CHECK(strcmp(out_id, "G1002") == 0);
+    CHECK(daily_template_station(&state, "G1001", "2026-12-30",
+                                 out_station) == 0);
+    CHECK(strcmp(out_station, "北京南") == 0);
+    CHECK(daily_template_station(&state, "G1002", "2026-12-30",
+                                 out_station) == 0);
+    CHECK(strcmp(out_station, "上海虹桥") == 0);
+
+    /* B 日：两列列车交换方向，当前站也交换 */
+    CHECK(daily_plan_expected_train(&state, 0, "2026-12-31", out_id) == 0);
+    CHECK(strcmp(out_id, "G1002") == 0);
+    CHECK(daily_plan_expected_train(&state, 1, "2026-12-31", out_id) == 0);
+    CHECK(strcmp(out_id, "G1001") == 0);
+    CHECK(daily_template_station(&state, "G1001", "2026-12-31",
+                                 out_station) == 0);
+    CHECK(strcmp(out_station, "上海虹桥") == 0);
+    CHECK(daily_template_station(&state, "G1002", "2026-12-31",
+                                 out_station) == 0);
+    CHECK(strcmp(out_station, "北京南") == 0);
+
+    /* 非日常计划模板保持自身当前站 */
+    CHECK(daily_template_station(&state, "G9501", "2026-12-31",
+                                 out_station) == 0);
+    CHECK(strcmp(out_station, "北京南") == 0);
+    CHECK(daily_plan_expected_train(&state, 9, "2026-12-31",
+                                    out_id) == -1);
+    CHECK(daily_template_station(&state, "NOPE", "2026-12-31",
+                                 out_station) == -1);
+
+    railsys_state_destroy(&state);
+}
+
 // 测试统一索引封装的类型解析与基础容器初始化/销毁。
 static void test_index_wrapper(void)
 {
@@ -647,6 +727,12 @@ static void test_services_and_persistence(void)
     CHECK(date_add_days(today, -1, yesterday) == 0);
     CHECK(date_add_days(today, -8, old_date) == 0);
     CHECK(date_add_days(today, -7, edge_date) == 0);
+    CHECK(date_plan_day("2026-12-30") == 0);
+    CHECK(date_plan_day("2026-12-31") == 1);
+    CHECK(date_plan_day("2026-12-29") == 1);
+    CHECK(date_plan_day("2027-01-01") == 0);
+    CHECK(date_plan_day("2026-02-30") == -1);
+    CHECK(date_plan_day(nullptr) == -1);
 
     railsys_state_init(&first);
     CHECK(railsys_state_load_date(&first, today, &error) == 0);
@@ -974,6 +1060,7 @@ int main(void)
     test_hash();
     test_btree();
     test_btree_persistence();
+    test_daily_plan_helpers();
     test_index_wrapper();
     test_groups_and_seats();
     test_services_and_persistence();

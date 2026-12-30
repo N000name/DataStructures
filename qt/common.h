@@ -17,6 +17,19 @@ static inline QString qs(const char *text)
     return QString::fromUtf8(text != nullptr ? text : "");
 }
 
+static inline QString planDayName(const QString &date)
+{
+    int day = date_plan_day(date.toUtf8().constData());
+
+    if (day == 1) {
+        return QStringLiteral("B日");
+    }
+    if (day == 0) {
+        return QStringLiteral("A日");
+    }
+    return QString();
+}
+
 static inline bool trainIsCrossDay(const Train *t)
 {
     return strcmp(t->depart, t->arrive) > 0;
@@ -41,7 +54,12 @@ static inline QTableWidgetItem *readOnlyItem(const QString &text)
 static inline const Station *findStation(const RailsysState *state,
                                          const char *name)
 {
-    return station_find(&state->stations, name);
+    const Station *found = station_hash_find(state, name);
+
+    if (found == nullptr) {
+        found = station_find(&state->stations, name);
+    }
+    return found;
 }
 
 static inline QString stationGrade(const RailsysState *state,
