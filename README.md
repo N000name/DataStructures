@@ -147,7 +147,7 @@ make run-qt                    # 构建并启动 Qt 界面（推荐）
 
 ### 购票系统
 
-五步向导，界面顶部显示步骤与日期：
+五步向导，界面顶部显示步骤与日期选择器：可选择今天起 15 天内的出行日期，支持“‹ / ›”前后一天和“今天”快捷按钮；切换日期会自动重新加载所选日期的车次、余票、编组与中转方案，并重置当前购票流程回到第 1 步（购票数据按所选日期独立保存）。
 
 1. **选择出发地与目的地**：左右两个可搜索站点列表（只显示站名与城市，不显示车站等级），均支持经停站，起终点不能相同；支持“互换”按钮与已选行程提示；
 2. **选择直达或中转**：路线选好后，在同一界面的醒目切换按钮中选择“直达”或“中转”（未选路线时按钮禁用；选中后按钮高亮并显示模式说明，下方按钮变为“查看直达车次”或“查询中转方案”）；
@@ -292,7 +292,8 @@ make run-qt                    # 构建并启动 Qt 界面（推荐）
 │       ├── groups/groups.csv
 │       ├── seats/YYYY-MM-DD.csv
 │       ├── bookings/YYYY-MM-DD.csv
-│       └── passengers/YYYY-MM-DD.csv
+│       ├── passengers/YYYY-MM-DD.csv
+│       └── btree_index.idx          # 路线/车次持久化 B 树索引（运行时）
 ├── Makefile
 ├── README.md
 ├── verify.sh
@@ -613,6 +614,9 @@ tests/test_core      核心测试程序
 | `seat free --date 日期 --train 编号 --coach 编号 --id 座席号` | 释放指定日期的座席 |
 | `seat list [--date 日期] --train 编号 --coach 编号` | 打印指定日期、指定车厢的已占用座席 |
 | `search station --keyword 关键词` | 用 KMP 在 `data/stations.csv` 的站名中搜索，输出 `station\tcity\tstation\tgrade` |
+| `search train --keyword 关键词` | 用 KMP 在当日车次编号、起终点、经停站中搜索，输出 `train\tid\tfrom\tto\tdepart\tarrive` |
+| `station query --id S001 \| --name 站名` | 用哈希表按站点编号（`S001`...）或站名精确查找，输出 `station\tid\tcity\tstation\tgrade` |
+| `index range --type bst [--low 编号] [--high 编号]` | 用 BST 按车次编号闭区间范围查询，输出 `index\tbst\tid\tfrom\tto\tdepart\tarrive` |
 | `index query --type bst\|hash\|btree --id 车次` | 用指定索引查询当前日期车次，输出 `index\ttype\tid\tfrom\tto\tdepart\tarrive` |
 | `index bench --queries 100000` | 用同一份当前日期车次分别构建三种索引并执行同样次数查询，输出 `type\tbuild_ms\tquery_ms\tfound` 表头及 bst/hash/btree 三行 |
 
@@ -658,17 +662,17 @@ tests/test_core      核心测试程序
 
 ## 检索数据结构（KMP / BST / 哈希表 / B 树）
 
-在不改变原有业务数据与持久化文件的前提下，核心层新增四种检索结构，统一数据源为当前日期状态 `RailsysState.trains`，索引仅在内存中按需构建，不写入任何文件。
+核心层在原有数据文件基础上提供四种检索能力：KMP 做站名/车次关键词搜索；BST 按车次编号建索引并支持范围查询；哈希表按车次编号、站点编号做精确查找；4 阶 B 树除内存索引外，还把路线编号与当前日期车次编号持久化到运行时索引文件 `data/state/btree_index.idx`（不修改 `data/` 静态种子数据）。
 
 ### 实现概览与复杂度
 
 | 结构 | 实现方式 | 时间复杂度 | 空间复杂度 | 适用场景 | 代码地址 |
 | --- | --- | --- | --- | --- | --- |
-| KMP | 自求 `next` 数组（最长相等前后缀），主串指针不回退，按字节匹配 UTF-8 | 预处理 O(m)，匹配 O(n+m) | O(m) | 站点名称等中文关键词子串搜索 | `src/kmp.cpp` |
-| 普通 BST | 按车次编号字典序插入，左小右大，不旋转不平衡 | 平均 O(log n)，最坏 O(n) | O(n) | 数据量较小、需要有序动态集合的简单索引 | `src/bst.cpp` |
-| 哈希表 | 自写 FNV-1a 32 位哈希；开放寻址 + 线性探测，容量 1024 | 平均 O(1)，最坏 O(n) | O(1024) | 高频按车次编号精确查询（如购票/改签前校验） | `src/hash.cpp` |
-| 4 阶 B 树 | 每节点最多 3 个关键字；插入前对满子节点预分裂，保持所有叶子同层 | 查找/插入 O(log_4 n) | O(n) | 大规模有序索引、减少树高与节点访问次数 | `src/btree.cpp` |
-| 统一索引封装 | `TrainIndex` 同时持有三者；`train_index_build_type` 可单独构建某一种，`train_index_query` 先查索引再取车次 | 构建 O(n log n) / O(n) | O(n) | CLI 查询与性能基准测试 | `src/index.cpp` |
+| KMP | 自求 `next` 数组（最长相等前后缀），主串指针不回退，按 UTF-8 字节匹配中文 | 预处理 O(m)，匹配 O(n+m) | O(m) | 站名关键词搜索、车次编号/起终点/经停站关键词搜索 | `src/kmp.cpp` |
+| 普通 BST | 按车次编号字典序插入，左小右大，不旋转；`bst_range_collect` 中序遍历并剪枝实现闭区间范围查询 | 单点平均 O(log n)，最坏 O(n)；范围 O(log n + k)（最坏 O(n + k)） | O(n) | 按车次编号有序检索与范围查询（如 `G1001`–`G1005`） | `src/bst.cpp` |
+| 哈希表 | 自写 FNV-1a 32 位哈希；开放寻址 + 线性探测，容量 1024；值域保存车次/站点下标 | 平均 O(1)，最坏 O(n) | O(1024) | 车次编号精确查找（购票/座席/车次操作）、站点编号/站名精确查找 | `src/hash.cpp` |
+| 4 阶 B 树 | 每节点最多 3 个关键字；插入前对满子节点预分裂；`btree_save`/`btree_load` 序列化整棵树 | 查找/插入 O(log_4 n) | O(n) | 大规模车次/路线持久化索引（`data/state/btree_index.idx`） | `src/btree.cpp` |
+| 统一索引封装 | `TrainIndex` 同时持有三者；构建/增量同步/按编号查找；维护持久化 B 树索引与站点哈希索引 | 构建 O(n log n) / O(n) | O(n) | 服务层查找、CLI 查询与性能基准测试 | `src/index.cpp` |
 
 ### CLI 示例
 
@@ -677,6 +681,20 @@ tests/test_core      核心测试程序
 ./railsys search station --keyword 北京
 # station	北京	北京南	特等站
 # station	北京	北京西	特等站
+
+# KMP 车次关键词搜索：匹配车次编号/起终点/经停站
+./railsys search train --keyword 北京
+# train	G1001	北京南	上海虹桥	06:00	10:11
+
+# 哈希表站点精确查询：站点编号 S001 按 stations.csv 顺序生成
+./railsys station query --id S001
+./railsys station query --name 北京南
+# station	S001	北京	北京南	特等站
+
+# BST 范围查询：闭区间 [G1001, G1005]，按编号升序输出
+./railsys index range --type bst --low G1001 --high G1005
+# index	bst	G1001	北京南	上海虹桥	06:00	10:11
+# ...
 
 # 三种索引查询当前日期车次：输出 index  type  id  from  to  depart  arrive
 ./railsys index query --type bst --id G1001
@@ -691,6 +709,20 @@ tests/test_core      核心测试程序
 # hash	0.008	1.731	100000
 # btree	0.060	3.737	100000
 ```
+
+### 核心服务接入索引
+
+`RailsysState` 内嵌 `TrainIndex train_index`，由核心层自动维护并用于实际查找：
+
+- `railsys_state_init` 初始化三种索引，`railsys_state_destroy` 释放；
+- 按日期装载车次（`train_state_load`）后重建索引；
+- 新增车次（`service_train_add`、路线派车、每日计划/一键开行）通过 `train_index_add_id` 增量同步三种索引，哈希表同时记录车次在 `trains` 顺序表中的下标；
+- 删除车次、更换执行列车（`service_train_del`、`service_train_trip_update` 换车分支）后调用 `train_index_rebuild` 重建索引；
+- 核心服务层所有按车次编号查找统一走 `train_index_lookup` / `train_index_lookup_mut`（内部通过哈希表 O(1) 定位下标），包括：车次存在性校验、购票、指定座位购票、座席分配/释放/清空、车次更新/删除、模板删除级联、路线时刻装载、一键开行已开行判断、行程修改目标校验、中转结果取两程车次详情等；
+- 中转候选筛选仍需按线路/时刻遍历车次，但候选取详情和后续操作均通过索引完成；
+- `train_index_query` 在索引确认命中后直接使用哈希表中的车次下标返回完整记录；
+- 站点精确查找使用 `RailsysState.station_index` 哈希表：装载站点后调用 `station_index_build`，同时把站名与站点编号（`S001`... 按 `stations.csv` 顺序生成）映射到站点下标；核心校验统一调用 `station_hash_find`，CLI 提供 `station query`；
+- B 树持久化：`btree_save`/`btree_load` 以文本表头 `RAILBTR1 4 <key_count>` + 先序节点记录保存/恢复整棵树；`train_index_persist_btree` 将当前路线库编号与当日车次编号写入 `data/state/btree_index.idx`，状态装载与车次保存时自动刷新，`train_index_load_persistent_btree` 可重新装载该文件。
 
 ### 选择建议
 

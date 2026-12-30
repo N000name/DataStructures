@@ -13,7 +13,7 @@ echo "== 0. 清理运行时状态 =="
 for d in trains groups routes bookings passengers seats; do
   rm -f data/state/$d/*.csv
 done
-rm -f data/state/rotation.csv
+rm -f data/state/rotation.csv data/state/btree_index.idx
 mkdir -p data/state/groups data/state/seats data/state/trains \
          data/state/passengers data/state/bookings data/state/routes
 echo "  已重置 data/state/（当天车次将在首次加载时自动开行），today=$today"
@@ -229,6 +229,52 @@ for idx_type in bst hash btree; do
   fi
 done
 
+# KMP 车次关键词搜索
+out=$(./railsys search train --keyword 北京 2>/dev/null)
+echo "$out" | grep -q '^train	G1001	北京南	上海虹桥	06:00	10:11$' \
+  && ok "KMP 车次关键词搜索命中 G1001" || bad "KMP 车次搜索失败"
+if echo "$out" | awk -F'\t' 'NF!=6 || $1!="train" {exit 1}'; then
+  ok "车次关键词搜索输出 6 列"
+else
+  bad "车次关键词搜索输出格式错误"
+fi
+empty=$(./railsys search train --keyword 不存在的关键词 2>/dev/null | wc -l)
+[ "$empty" = "0" ] && ok "KMP 车次搜索未命中返回空结果" || bad "车次搜索未命中输出 $empty 行"
+
+# 哈希表站点编号/站名精确查找
+expected_station=$(printf 'station\tS001\t北京\t北京南\t特等站')
+out=$(./railsys station query --id S001 2>/dev/null)
+[ "$out" = "$expected_station" ] && ok "station query --id S001 精确命中北京南" || bad "站点编号查询失败：$out"
+out=$(./railsys station query --name 北京南 2>/dev/null)
+[ "$out" = "$expected_station" ] && ok "station query --name 北京南 精确命中" || bad "站名精确查询失败：$out"
+if ./railsys station query --id S999 >/dev/null 2>&1; then
+  bad "未知站点编号未返回非 0"
+else
+  ok "未知站点编号查询返回非 0"
+fi
+
+# BST 范围查询
+range=$(./railsys index range --type bst --low G1001 --high G1005 2>/dev/null)
+n=$(echo "$range" | wc -l)
+[ "$n" = "5" ] && ok "BST 范围查询 [G1001,G1005] 返回 5 趟" || bad "BST 范围查询返回 $n 行"
+if echo "$range" | awk -F'\t' 'NF!=7 || $1!="index" || $2!="bst" || $3<"G1001" || $3>"G1005" || (prev!="" && $3<prev) {exit 1} {prev=$3} END{exit (NR==5)?0:1}'; then
+  ok "BST 范围查询结果按编号升序且均在闭区间内"
+else
+  bad "BST 范围查询结果顺序或范围错误"
+fi
+
+# B 树持久化索引文件
+if [ -f data/state/btree_index.idx ] && head -n 1 data/state/btree_index.idx | grep -q '^RAILBTR1 4 '; then
+  ok "B 树持久化索引文件生成且表头正确"
+else
+  bad "缺少 B 树持久化索引或表头错误"
+fi
+if grep -q 'G1001' data/state/btree_index.idx && grep -q 'R001' data/state/btree_index.idx; then
+  ok "B 树持久化索引同时包含车次与路线编号"
+else
+  bad "B 树持久化索引缺少车次/路线编号"
+fi
+
 echo "== 6. 日期隔离与只读 =="
 m=$(./railsys train list --date "$tomorrow" 2>/dev/null | wc -l)
 [ "$m" = "220" ] && ok "次日自动开行 220 趟" || bad "次日车次 $m"
@@ -250,6 +296,11 @@ if command -v cmake >/dev/null 2>&1 && [ -f /usr/lib/x86_64-linux-gnu/cmake/Qt5W
       && ok "管理员窗口冒烟测试通过" || bad "管理员窗口启动失败"
     QT_QPA_PLATFORM=offscreen RAILSYS_QT_SMOKE=ticket timeout 30 ./build-qt/railsys-qt >/dev/null 2>&1 \
       && ok "购票窗口冒烟测试通过" || bad "购票窗口启动失败"
+    QT_QPA_PLATFORM=offscreen RAILSYS_QT_SMOKE=ticket-date timeout 30 ./build-qt/railsys-qt >/dev/null 2>&1 \
+      && ok "购票窗口日期切换冒烟测试通过" || bad "购票窗口日期切换失败"
+    rm -f "data/state/trains/$tomorrow.csv" "data/state/routes/$tomorrow.csv" \
+          "data/state/seats/$tomorrow.csv" "data/state/bookings/$tomorrow.csv" \
+          "data/state/passengers/$tomorrow.csv"
   else
     bad "Qt 界面构建失败"
   fi

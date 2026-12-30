@@ -2,6 +2,7 @@
 
 #include <QButtonGroup>
 #include <QComboBox>
+#include <QDateEdit>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -64,6 +65,39 @@ TicketWindow::TicketWindow(QWidget *parent) : QMainWindow(parent)
     titleCol->addWidget(title);
     titleCol->addWidget(sub);
     heroLayout->addLayout(titleCol);
+    heroLayout->addSpacing(16);
+    QLabel *dateLabel = new QLabel(QStringLiteral("出行日期:"), hero);
+    dateLabel->setObjectName(QStringLiteral("heroSub"));
+    QPushButton *prevDateBtn = new QPushButton(QStringLiteral("‹"), hero);
+    prevDateBtn->setToolTip(QStringLiteral("前一天"));
+    prevDateBtn->setFixedWidth(34);
+    dateEdit = new QDateEdit(hero);
+    dateEdit->setCalendarPopup(true);
+    dateEdit->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
+    dateEdit->setToolTip(
+        QStringLiteral("选择出行日期：可购买今天起 15 天内的车票；切换日期会重新加载当天车次与余票"));
+    QPushButton *nextDateBtn = new QPushButton(QStringLiteral("›"), hero);
+    nextDateBtn->setToolTip(QStringLiteral("后一天"));
+    nextDateBtn->setFixedWidth(34);
+    QPushButton *todayDateBtn = new QPushButton(
+        QStringLiteral("今天"), hero);
+    heroLayout->addWidget(dateLabel);
+    heroLayout->addWidget(prevDateBtn);
+    heroLayout->addWidget(dateEdit);
+    heroLayout->addWidget(nextDateBtn);
+    heroLayout->addWidget(todayDateBtn);
+    {
+        char todayBuf[DATE_TEXT];
+        QDate todayDate;
+
+        date_today(todayBuf);
+        todayDate = QDate::fromString(qs(todayBuf),
+                                      QStringLiteral("yyyy-MM-dd"));
+        updatingDate = true;
+        dateEdit->setDateRange(todayDate, todayDate.addDays(15));
+        dateEdit->setDate(todayDate);
+        updatingDate = false;
+    }
     heroLayout->addStretch();
     stepLabel = new QLabel(hero);
     stepLabel->setObjectName(QStringLiteral("heroChip"));
@@ -75,6 +109,33 @@ TicketWindow::TicketWindow(QWidget *parent) : QMainWindow(parent)
     root->addWidget(hero);
     connect(backMenu, &QPushButton::clicked, this,
             [this]() { this->close(); });
+    connect(prevDateBtn, &QPushButton::clicked, this,
+            [this]() { changeTicketDate(-1); });
+    connect(nextDateBtn, &QPushButton::clicked, this,
+            [this]() { changeTicketDate(1); });
+    connect(todayDateBtn, &QPushButton::clicked, this, [this]() {
+        char todayBuf[DATE_TEXT];
+        QDate todayDate;
+
+        date_today(todayBuf);
+        todayDate = QDate::fromString(qs(todayBuf),
+                                      QStringLiteral("yyyy-MM-dd"));
+        if (dateEdit != nullptr && dateEdit->date() != todayDate) {
+            dateEdit->setDate(todayDate);
+        } else if (loaded) {
+            reloadDate(qs(todayBuf));
+        }
+    });
+    connect(dateEdit, &QDateEdit::dateChanged, this,
+            [this](const QDate &date) {
+                if (updatingDate || !loaded) {
+                    return;
+                }
+                QString text = date.toString(QStringLiteral("yyyy-MM-dd"));
+                if (text != dateText) {
+                    reloadDate(text);
+                }
+            });
 
     // 步骤条
     QHBoxLayout *stepper = new QHBoxLayout();
@@ -121,22 +182,70 @@ TicketWindow::~TicketWindow()
 void TicketWindow::reload()
 {
     char today[DATE_TEXT];
-    RailsysError error;
+    QString target;
 
-    date_today(today);
+    if (dateEdit != nullptr) {
+        target = dateEdit->date().toString(QStringLiteral("yyyy-MM-dd"));
+    }
+    if (target.isEmpty()) {
+        date_today(today);
+        target = qs(today);
+    }
+    reloadDate(target);
+}
+
+void TicketWindow::reloadDate(const QString &date)
+{
+    RailsysError error;
+    QString oldDate = dateText;
+
     if (loaded) {
         railsys_state_destroy(&state);
         railsys_state_init(&state);
         loaded = false;
     }
-    if (railsys_state_load_date(&state, today, &error) != 0) {
-        QMessageBox::warning(this, QStringLiteral("加载失败"),
+    if (railsys_state_load_date(&state, date.toUtf8().constData(),
+                                &error) != 0) {
+        QMessageBox::warning(this, QStringLiteral("日期加载失败"),
                              qs(error.message));
+        if (dateEdit != nullptr && !oldDate.isEmpty()) {
+            updatingDate = true;
+            dateEdit->setDate(QDate::fromString(
+                oldDate, QStringLiteral("yyyy-MM-dd")));
+            updatingDate = false;
+        }
         return;
     }
     loaded = true;
-    dateText = qs(today);
+    dateText = date;
+    if (dateEdit != nullptr) {
+        updatingDate = true;
+        dateEdit->setDate(QDate::fromString(
+            date, QStringLiteral("yyyy-MM-dd")));
+        updatingDate = false;
+    }
+    if (stepLabel != nullptr) {
+        stepLabel->setText(QStringLiteral("日期 ") + dateText);
+    }
     resetFlow();
+}
+
+void TicketWindow::changeTicketDate(int days)
+{
+    if (dateEdit == nullptr) {
+        return;
+    }
+    QDate target = dateEdit->date().addDays(days);
+
+    if (target < dateEdit->minimumDate()) {
+        target = dateEdit->minimumDate();
+    }
+    if (target > dateEdit->maximumDate()) {
+        target = dateEdit->maximumDate();
+    }
+    if (target != dateEdit->date()) {
+        dateEdit->setDate(target);
+    }
 }
 
 void TicketWindow::resetFlow()
@@ -919,10 +1028,10 @@ void TicketWindow::refreshTypes()
         if (!hasActivePlan) {
             return;
         }
-        const Train *t1 = seqlist_find_by_id(
-            (SeqList *)&state.trains, activePlan.train1);
-        const Train *t2 = seqlist_find_by_id(
-            (SeqList *)&state.trains, activePlan.train2);
+        const Train *t1 =
+            train_index_lookup(&state, activePlan.train1);
+        const Train *t2 =
+            train_index_lookup(&state, activePlan.train2);
 
         if (t1 == nullptr || t2 == nullptr) {
             return;
@@ -1145,7 +1254,7 @@ void TicketWindow::buildSeatPage()
         formError->clear();
     });
     connect(autoSeatBtn, &QPushButton::clicked, this, [this]() {
-        const Train *train = selectedTrain();
+        const Train *train = activeTrain();
         Group *group = train != nullptr
                            ? group_find(state.groups, state.group_count,
                                         train->id)
@@ -1154,8 +1263,8 @@ void TicketWindow::buildSeatPage()
         if (train == nullptr || group == nullptr) {
             return;
         }
-        std::string fs = fromStation.toStdString();
-        std::string ts = toStation.toStdString();
+        std::string fs = activeFrom().toStdString();
+        std::string ts = activeTo().toStdString();
         for (int ci = 0; ci < coachIds.size(); ++ci) {
             Coach *coach = group_find_coach(
                 group, coachIds[ci].toUtf8().constData());
@@ -1414,7 +1523,7 @@ const Train *TicketWindow::activeTrain() const
     const char *id = transferLeg == 0 ? activePlan.train1
                                       : activePlan.train2;
 
-    return seqlist_find_by_id((SeqList *)&state.trains, id);
+    return train_index_lookup(&state, id);
 }
 
 QString TicketWindow::activeFrom() const
@@ -1710,16 +1819,19 @@ void TicketWindow::buildPage4()
 void TicketWindow::submitPurchase()
 {
     RailsysError error;
-    const Train *train = selectedTrain();
+    const Train *train = nullptr;
     QString name = nameEdit->text().trimmed();
     QString idNumber = idEdit->text().trimmed();
     QString phone = phoneEdit->text().trimmed();
     QString email = emailEdit->text().trimmed();
 
     formError->clear();
-    if (train == nullptr) {
-        formError->setText(QStringLiteral("请先选择车次"));
-        return;
+    if (!transferMode) {
+        train = selectedTrain();
+        if (train == nullptr) {
+            formError->setText(QStringLiteral("请先选择车次"));
+            return;
+        }
     }
     if (name.isEmpty()) {
         formError->setText(QStringLiteral("姓名不能为空"));
@@ -1758,10 +1870,10 @@ void TicketWindow::submitPurchase()
             return;
         }
         {
-        const Train *t1 = seqlist_find_by_id(
-            (SeqList *)&state.trains, activePlan.train1);
-        const Train *t2 = seqlist_find_by_id(
-            (SeqList *)&state.trains, activePlan.train2);
+        const Train *t1 =
+            train_index_lookup(&state, activePlan.train1);
+        const Train *t2 =
+            train_index_lookup(&state, activePlan.train2);
         Group *g1 = t1 != nullptr
                         ? group_find(state.groups, state.group_count,
                                      t1->id)

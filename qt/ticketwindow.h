@@ -16,6 +16,7 @@ class QTableWidget;
 class QButtonGroup;
 class QRadioButton;
 class QComboBox;
+class QDateEdit;
 
 class TicketWindow : public QMainWindow
 {
@@ -25,6 +26,7 @@ public:
     ~TicketWindow() override;
 
     void reload();
+    void reloadDate(const QString &date);
 
 private:
     RailsysState state;
@@ -33,6 +35,8 @@ private:
 
     QStackedWidget *stack = nullptr;
     QLabel *stepLabel = nullptr;
+    QDateEdit *dateEdit = nullptr;
+    bool updatingDate = false;
     QLabel *stepPills[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     QPushButton *directModeBtn = nullptr;
     QPushButton *transferModeBtn = nullptr;
@@ -117,6 +121,7 @@ private:
     void refreshSeatGrid();
     void submitPurchase();
     void resetFlow();
+    void changeTicketDate(int days);
     void gotoPage(int index);
     void setStepText(const QString &text);
     void updateStepper(int currentPage);

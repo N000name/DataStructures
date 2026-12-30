@@ -253,8 +253,10 @@ static int cleanup_old_dates(const char *today, RailsysError *error)
 void railsys_state_init(RailsysState *state)
 {
     seqlist_init(&state->trains);
+    train_index_init(&state->train_index);
     seqlist_init(&state->templates);
     state->stations.length = 0;
+    hash_table_init(&state->station_index);
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
     state->rail_lines.length = 0;
@@ -308,6 +310,7 @@ int railsys_state_load_date(RailsysState *state, const char *date,
     if (load_stations(kStationDataPath, &state->stations, error) != 0) {
         return -1;
     }
+    station_index_build(state);
     if (coach_types_load(&state->coach_types, error) != 0) {
         return -1;
     }
@@ -356,7 +359,10 @@ int railsys_state_load_date(RailsysState *state, const char *date,
     if (booking_state_load(&state->bookings, date, error) != 0) {
         return -1;
     }
-    return passenger_state_load(&state->passengers, date, error);
+    if (passenger_state_load(&state->passengers, date, error) != 0) {
+        return -1;
+    }
+    return train_index_persist_btree(state, error);
 }
 
 // 在已装载编组的基础上切换到另一个日期，成功返回 0。
@@ -379,7 +385,11 @@ int railsys_state_switch_date(RailsysState *state, const char *date,
     }
     migrate_legacy_seat_file(state, date);
     group_reset_seats(state->groups, state->group_count);
-    return seat_state_load(state->groups, state->group_count, date, error);
+    if (seat_state_load(state->groups, state->group_count, date,
+                        error) != 0) {
+        return -1;
+    }
+    return train_index_persist_btree(state, error);
 }
 
 // 装载日期车次文件，不存在时创建只有表头的空文件。
@@ -397,11 +407,13 @@ int train_state_load(RailsysState *state, RailsysError *error)
         return -1;
     }
     seqlist_init(&state->trains);
+    train_index_rebuild(state);
     if (load_trains(path, state->trains.data, MAX_TRAINS, &count,
                     error) != 0) {
         return -1;
     }
     state->trains.length = count;
+    train_index_rebuild(state);
     return 0;
 }
 
@@ -415,7 +427,10 @@ int train_state_save(const RailsysState *state, RailsysError *error)
         railsys_error_set(error, "date file path is too long");
         return -1;
     }
-    return save_trains_path(&state->trains, path, error);
+    if (save_trains_path(&state->trains, path, error) != 0) {
+        return -1;
+    }
+    return train_index_persist_btree(state, error);
 }
 
 // 释放全部编组中的车厢节点并重置状态。
@@ -423,9 +438,11 @@ void railsys_state_destroy(RailsysState *state)
 {
     group_destroy_all(state->groups, state->group_count);
     state->group_count = 0;
+    train_index_destroy(&state->train_index);
     seqlist_init(&state->trains);
     seqlist_init(&state->templates);
     state->stations.length = 0;
+    hash_table_destroy(&state->station_index);
     state->coach_types.length = 0;
     state->formation_templates.length = 0;
     state->rail_lines.length = 0;

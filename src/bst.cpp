@@ -122,3 +122,55 @@ void bst_destroy(BstTree *tree)
     bst_free_node(tree->root);
     tree->root = nullptr;
 }
+
+
+// 递归收集中序区间编号，按升序写入 out。
+static void bst_range_visit(const BstNode *node, const char *low,
+                            const char *high, char out[][16],
+                            int max_out, int *count)
+{
+    int cmp_low;
+    int cmp_high;
+
+    if (node == nullptr || *count >= max_out) {
+        return;
+    }
+    cmp_low = (low != nullptr && low[0] != '\0')
+                  ? strcmp(node->id, low)
+                  : 0;
+    if (cmp_low < 0) {
+        bst_range_visit(node->right, low, high, out, max_out, count);
+        return;
+    }
+    cmp_high = (high != nullptr && high[0] != '\0')
+                   ? strcmp(node->id, high)
+                   : 0;
+    if (cmp_high > 0) {
+        bst_range_visit(node->left, low, high, out, max_out, count);
+        return;
+    }
+    bst_range_visit(node->left, low, high, out, max_out, count);
+    if (*count >= max_out) {
+        return;
+    }
+    snprintf(out[*count], 16, "%s", node->id);
+    ++(*count);
+    bst_range_visit(node->right, low, high, out, max_out, count);
+}
+
+// 区间查询：返回升序且位于 [low, high] 闭区间内的编号。
+int bst_range_collect(const BstTree *tree, const char *low,
+                      const char *high, char out[][16], int max_out)
+{
+    int count = 0;
+
+    if (tree == nullptr || out == nullptr || max_out <= 0) {
+        return 0;
+    }
+    if (low != nullptr && low[0] != '\0' && high != nullptr &&
+        high[0] != '\0' && strcmp(low, high) > 0) {
+        return 0;
+    }
+    bst_range_visit(tree->root, low, high, out, max_out, &count);
+    return count;
+}

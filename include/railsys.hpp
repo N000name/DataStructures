@@ -60,6 +60,9 @@ typedef struct {
     int length;
 } StationList;
 
+// 站点编号：按 stations.csv 顺序从 1 开始格式化为 S001、S002...
+void station_id_format(int index, char out[8]);
+
 // KMP 字符串匹配：返回 pattern 在 text 中首次出现的字节下标，未找到返回 -1。
 // text 或 pattern 为 nullptr 返回 -1；空 pattern 返回 0；支持 UTF-8 中文关键词。
 int kmp_search(const char *text, const char *pattern);
@@ -74,17 +77,25 @@ void bst_init(BstTree *tree);
 int bst_insert(BstTree *tree, const char *id);
 const char *bst_find(const BstTree *tree, const char *id);
 void bst_destroy(BstTree *tree);
+// 收集 [low, high] 闭区间内的编号（按字典序升序）；low/high 为 NULL 或空串表示无界；
+// 最多写入 max_out 个编号，返回实际写入个数。
+int bst_range_collect(const BstTree *tree, const char *low,
+                      const char *high, char out[][16], int max_out);
 
 // 开放寻址哈希表（线性探测、FNV-1a 自写哈希），按车次编号索引。
 typedef struct {
     char keys[HASH_TABLE_CAPACITY][16];
     unsigned char used[HASH_TABLE_CAPACITY];
+    int values[HASH_TABLE_CAPACITY];
     int count;
 } HashTable;
 
 void hash_table_init(HashTable *table);
 int hash_table_insert(HashTable *table, const char *id);
+int hash_table_insert_value(HashTable *table, const char *id,
+                            int value);
 const char *hash_table_find(const HashTable *table, const char *id);
+int hash_table_find_value(const HashTable *table, const char *id);
 void hash_table_destroy(HashTable *table);
 
 // 固定 4 阶 B 树（每个节点最多 3 个关键字），按车次编号索引。
@@ -97,6 +108,7 @@ void btree_init(BTree *tree);
 int btree_insert(BTree *tree, const char *id);
 const char *btree_find(const BTree *tree, const char *id);
 void btree_destroy(BTree *tree);
+int btree_count_keys(const BTree *tree);
 
 // 一节车厢内的一个座席槽位。
 typedef struct {
@@ -284,24 +296,7 @@ typedef struct {
     int free_seats2;
 } TransferPlan;
 
-// 核心运行时状态，由 main 或测试初始化，前端只通过服务层修改。
-typedef struct {
-    SeqList trains;
-    SeqList templates;
-    StationList stations;
-    CoachTypeList coach_types;
-    FormationTemplateList formation_templates;
-    RailLineList rail_lines;
-    StationRoutePoolList station_routes;
-    DailyPlanList daily_plan;
-    RouteLibrary routes;
-    PassengerList passengers;
-    BookingList bookings;
-    Group groups[MAX_GROUPS];
-    int group_count;
-    char current_date[DATE_TEXT];
-    char today[DATE_TEXT];
-} RailsysState;
+typedef struct RailsysState RailsysState;
 
 // 当前日期车次的三种内存索引（数据源为 RailsysState.trains，不写持久化文件）。
 #define INDEX_TYPE_BST 0
@@ -326,11 +321,48 @@ const Train *train_index_query(const RailsysState *state,
                                const char *id);
 int index_type_parse(const char *name);
 const char *index_type_name(int type);
+void train_index_rebuild(RailsysState *state);
+int train_index_add_id(RailsysState *state, const char *id, int pos);
+int train_index_lookup_pos(const RailsysState *state, const char *id);
+const Train *train_index_lookup(const RailsysState *state,
+                                const char *id);
+Train *train_index_lookup_mut(RailsysState *state, const char *id);
+
+// 核心运行时状态，由 main 或测试初始化，前端只通过服务层修改。
+typedef struct RailsysState {
+    SeqList trains;
+    TrainIndex train_index;
+    SeqList templates;
+    StationList stations;
+    HashTable station_index;
+    CoachTypeList coach_types;
+    FormationTemplateList formation_templates;
+    RailLineList rail_lines;
+    StationRoutePoolList station_routes;
+    DailyPlanList daily_plan;
+    RouteLibrary routes;
+    PassengerList passengers;
+    BookingList bookings;
+    Group groups[MAX_GROUPS];
+    int group_count;
+    char current_date[DATE_TEXT];
+    char today[DATE_TEXT];
+} RailsysState;
 
 // 统一错误文本；服务返回非 0 时由前端负责展示。
 typedef struct {
     char message[RAILSYS_ERROR_SIZE];
 } RailsysError;
+
+// B 树索引持久化：保存/装载带表头的 4 阶 B 树文件。
+int btree_save(const BTree *tree, const char *path, RailsysError *error);
+int btree_load(BTree *tree, const char *path, RailsysError *error);
+
+// 当前日期车次 + 路线库的持久化 B 树索引（data/state/btree_index.idx）。
+const char *train_index_persistent_path(void);
+int train_index_persist_btree(const RailsysState *state,
+                              RailsysError *error);
+int train_index_load_persistent_btree(BTree *tree, RailsysError *error);
 
 // 当前日期下车次的座席统计。
 typedef struct {
@@ -402,6 +434,13 @@ int load_stations(const char *path, StationList *out, RailsysError *error);
 // 按站点名称查找，找不到返回 nullptr。
 const Station *station_find(const StationList *stations,
                             const char *station_name);
+
+// 站点精确哈希索引：按站名或站点编号（S001...）查找；返回 state 内站点指针。
+void station_index_build(RailsysState *state);
+const Station *station_hash_find(const RailsysState *state,
+                                 const char *station_name);
+const Station *station_hash_find_by_id(const RailsysState *state,
+                                       const char *station_id);
 
 // 从 data/coach_types.csv 装载车厢类型。
 int coach_types_load(CoachTypeList *types, RailsysError *error);
@@ -793,8 +832,17 @@ int cmd_seat_list(RailsysState *state, int argc, char **argv);
 // 处理 search station 子命令：用 KMP 在站名中搜索关键词。
 int cmd_search_station(RailsysState *state, int argc, char **argv);
 
+// 处理 search train 子命令：用 KMP 搜索车次关键词。
+int cmd_search_train(RailsysState *state, int argc, char **argv);
+
+// 处理 station query 子命令：用哈希表按站点编号/站名精确查找。
+int cmd_station_query(RailsysState *state, int argc, char **argv);
+
 // 处理 index query 子命令：按 bst/hash/btree 查询当前日期车次。
 int cmd_index_query(RailsysState *state, int argc, char **argv);
+
+// 处理 index range 子命令：用 BST 范围查询车次编号。
+int cmd_index_range(RailsysState *state, int argc, char **argv);
 
 // 处理 index bench 子命令：对同一批车次测试三种索引构建与查询。
 int cmd_index_bench(RailsysState *state, int argc, char **argv);

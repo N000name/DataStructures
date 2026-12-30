@@ -450,7 +450,7 @@ int route_state_load(RailsysState *state, const char *date,
                 *nl = '\0';
             }
         }
-        train = seqlist_find_by_id((SeqList *)&state->trains, fields[0]);
+        train = train_index_lookup_mut(state, fields[0]);
         if (train == nullptr) {
             continue;
         }

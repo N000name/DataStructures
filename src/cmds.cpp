@@ -1048,3 +1048,149 @@ int cmd_index_bench(RailsysState *state, int argc, char **argv)
     }
     return 0;
 }
+
+
+// 处理 search train：用 KMP 在车次编号、起终点与经停站中搜索关键词。
+int cmd_search_train(RailsysState *state, int argc, char **argv)
+{
+    const char *keyword = nullptr;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--keyword") == 0) {
+            keyword = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (keyword == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys search train --keyword <text>\n");
+        return 2;
+    }
+    for (i = 0; i < state->trains.length; ++i) {
+        const Train *t = &state->trains.data[i];
+        int matched = 0;
+        int k;
+
+        if (kmp_search(t->id, keyword) >= 0 ||
+            kmp_search(t->from, keyword) >= 0 ||
+            kmp_search(t->to, keyword) >= 0) {
+            matched = 1;
+        }
+        for (k = 0; k < t->stop_count && matched == 0; ++k) {
+            if (kmp_search(t->stop_station[k], keyword) >= 0) {
+                matched = 1;
+            }
+        }
+        if (matched != 0) {
+            printf("train\t%s\t%s\t%s\t%s\t%s\n", t->id, t->from, t->to,
+                   t->depart, t->arrive);
+        }
+    }
+    return 0;
+}
+
+// 处理 station query：用哈希表按站点编号或站名精确查找。
+int cmd_station_query(RailsysState *state, int argc, char **argv)
+{
+    const char *station_id = nullptr;
+    const char *station_name = nullptr;
+    const Station *st = nullptr;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--id") == 0) {
+            station_id = argv[i + 1];
+        } else if (strcmp(argv[i], "--name") == 0) {
+            station_name = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if ((station_id == nullptr && station_name == nullptr) ||
+        (station_id != nullptr && station_name != nullptr)) {
+        fprintf(stderr,
+                "error: usage: railsys station query --id S001 | "
+                "--name <station>\n");
+        return 2;
+    }
+    if (station_id != nullptr) {
+        st = station_hash_find_by_id(state, station_id);
+    } else {
+        st = station_hash_find(state, station_name);
+    }
+    if (st == nullptr) {
+        fprintf(stderr, "error: station not found\n");
+        return 1;
+    }
+    {
+        char idbuf[8];
+        int pos = (int)(st - state->stations.data);
+
+        station_id_format(pos, idbuf);
+        printf("station\t%s\t%s\t%s\t%s\n", idbuf, st->city, st->station,
+               st->grade);
+    }
+    return 0;
+}
+
+// 处理 index range：用 BST 按车次编号范围查询当前日期车次。
+int cmd_index_range(RailsysState *state, int argc, char **argv)
+{
+    const char *type_name = nullptr;
+    const char *low = nullptr;
+    const char *high = nullptr;
+    char ids[MAX_TRAINS][16];
+    int count;
+    int i;
+
+    for (i = 0; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "error: incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--type") == 0) {
+            type_name = argv[i + 1];
+        } else if (strcmp(argv[i], "--low") == 0) {
+            low = argv[i + 1];
+        } else if (strcmp(argv[i], "--high") == 0) {
+            high = argv[i + 1];
+        } else {
+            fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (type_name != nullptr &&
+        index_type_parse(type_name) != INDEX_TYPE_BST) {
+        fprintf(stderr, "error: index range only supports bst\n");
+        return 2;
+    }
+    if (low == nullptr && high == nullptr) {
+        fprintf(stderr,
+                "error: usage: railsys index range [--type bst] "
+                "[--low id] [--high id]\n");
+        return 2;
+    }
+    count = bst_range_collect(&state->train_index.bst, low, high, ids,
+                              MAX_TRAINS);
+    for (i = 0; i < count; ++i) {
+        const Train *t = train_index_lookup(state, ids[i]);
+
+        if (t != nullptr) {
+            printf("index\tbst\t%s\t%s\t%s\t%s\t%s\n", t->id, t->from,
+                   t->to, t->depart, t->arrive);
+        }
+    }
+    return 0;
+}

@@ -10,6 +10,7 @@
 #include <QLabel>
 #include <QProcess>
 #include <QPushButton>
+#include <QDateEdit>
 #include <QTabWidget>
 #include <QTimer>
 #include <QThread>
@@ -154,9 +155,17 @@ int main(int argc, char **argv)
 
     const QString smoke = qEnvironmentVariable("RAILSYS_QT_SMOKE");
     if (!smoke.isEmpty()) {
-        QWidget *window = smoke == QStringLiteral("ticket")
+        bool is_ticket = smoke == QStringLiteral("ticket") ||
+                         smoke == QStringLiteral("ticket-date");
+        QWidget *window = is_ticket
                               ? static_cast<QWidget *>(new TicketWindow())
                               : static_cast<QWidget *>(new AdminWindow());
+        if (smoke == QStringLiteral("ticket-date")) {
+            QDateEdit *dateEdit = window->findChild<QDateEdit *>();
+            if (dateEdit != nullptr) {
+                dateEdit->setDate(dateEdit->date().addDays(1));
+            }
+        }
         if (smoke == QStringLiteral("diagram")) {
             QTabWidget *tabs = window->findChild<QTabWidget *>();
             if (tabs != nullptr) {

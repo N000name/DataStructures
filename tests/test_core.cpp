@@ -274,6 +274,32 @@ static void test_bst(void)
     }
     CHECK(ok == 1);
     CHECK(bst_find(&tree, "K9999") == nullptr);
+    {
+        char range_out[64][16];
+        int n;
+
+        n = bst_range_collect(&tree, "K0010", "K0020", range_out, 64);
+        CHECK(n == 11);
+        CHECK(strcmp(range_out[0], "K0010") == 0);
+        CHECK(strcmp(range_out[10], "K0020") == 0);
+        n = bst_range_collect(&tree, "K0045", nullptr, range_out, 64);
+        CHECK(n == 5);
+        CHECK(strcmp(range_out[4], "K0049") == 0);
+        n = bst_range_collect(&tree, nullptr, "G1001", range_out, 64);
+        CHECK(n == 2);
+        CHECK(strcmp(range_out[0], "G0500") == 0);
+        CHECK(strcmp(range_out[1], "G1001") == 0);
+        n = bst_range_collect(&tree, nullptr, nullptr, range_out, 3);
+        CHECK(n == 3);
+        CHECK(strcmp(range_out[0], "G0500") == 0);
+        CHECK(bst_range_collect(&tree, "K9999", "K0000", range_out,
+                                64) == 0);
+        CHECK(bst_range_collect(&tree, "K0010", "K0010", range_out,
+                                64) == 1);
+        CHECK(bst_range_collect(nullptr, "A", "Z", range_out, 64) == 0);
+        CHECK(bst_range_collect(&tree, "A", "Z", nullptr, 64) == 0);
+        CHECK(bst_range_collect(&tree, "A", "Z", range_out, 0) == 0);
+    }
     bst_destroy(&tree);
     CHECK(tree.root == nullptr);
     CHECK(bst_find(&tree, "G1001") == nullptr);
@@ -307,6 +333,15 @@ static void test_hash(void)
     CHECK(hash_table_find(&table, "G0100") != nullptr &&
           strcmp(hash_table_find(&table, "G0100"), "G0100") == 0);
     CHECK(hash_table_find(&table, "G9999") == nullptr);
+    CHECK(hash_table_insert_value(&table, "V0001", 42) == 1);
+    CHECK(hash_table_find_value(&table, "V0001") == 42);
+    CHECK(hash_table_insert_value(&table, "V0001", 7) == 0);
+    CHECK(hash_table_find_value(&table, "V0001") == 42);
+    CHECK(hash_table_insert_value(&table, "V0002", 0) == 1);
+    CHECK(hash_table_find_value(&table, "V0002") == 0);
+    CHECK(hash_table_find_value(&table, "V9999") == -1);
+    CHECK(hash_table_find_value(nullptr, "V0001") == -1);
+    CHECK(hash_table_insert_value(nullptr, "V0001", 1) == -1);
 
     for (i = 0; i < 300; ++i) {
         snprintf(id, sizeof(id), "H%04d", i);
@@ -401,6 +436,48 @@ static void test_btree(void)
     btree_destroy(&tree);
 }
 
+// 测试 B 树持久化保存/装载与边界。
+static void test_btree_persistence(void)
+{
+    BTree tree;
+    BTree loaded;
+    RailsysError error;
+    char id[16];
+    int i;
+
+    btree_init(&tree);
+    for (i = 0; i < 40; ++i) {
+        snprintf(id, sizeof(id), "G%04d", 1200 - i * 3);
+        CHECK(btree_insert(&tree, id) == 1);
+    }
+    CHECK(btree_count_keys(&tree) == 40);
+    CHECK(btree_save(&tree, "btree_test.idx", &error) == 0);
+    btree_init(&loaded);
+    CHECK(btree_load(&loaded, "btree_test.idx", &error) == 0);
+    CHECK(btree_count_keys(&loaded) == 40);
+    CHECK(btree_find(&loaded, "G1200") != nullptr);
+    CHECK(btree_find(&loaded, "G1200") != nullptr &&
+          strcmp(btree_find(&loaded, "G1200"), "G1200") == 0);
+    CHECK(btree_find(&loaded, "G1083") != nullptr);
+    CHECK(btree_find(&loaded, "G9999") == nullptr);
+    btree_destroy(&tree);
+    btree_destroy(&loaded);
+
+    btree_init(&tree);
+    CHECK(btree_count_keys(&tree) == 0);
+    CHECK(btree_save(&tree, "btree_empty.idx", &error) == 0);
+    CHECK(btree_load(&loaded, "btree_empty.idx", &error) == 0);
+    CHECK(loaded.root == nullptr);
+    btree_destroy(&tree);
+    btree_destroy(&loaded);
+
+    btree_init(&tree);
+    CHECK(btree_save(nullptr, "btree_bad.idx", &error) == -1);
+    CHECK(btree_load(&tree, "no_such_btree.idx", &error) == -1);
+    CHECK(error.message[0] != '\0');
+    btree_destroy(&tree);
+}
+
 // 测试统一索引封装的类型解析与基础容器初始化/销毁。
 static void test_index_wrapper(void)
 {
@@ -415,6 +492,14 @@ static void test_index_wrapper(void)
     CHECK(strcmp(index_type_name(INDEX_TYPE_BST), "bst") == 0);
     CHECK(strcmp(index_type_name(INDEX_TYPE_HASH), "hash") == 0);
     CHECK(strcmp(index_type_name(INDEX_TYPE_BTREE), "btree") == 0);
+    {
+        char sid[8];
+
+        station_id_format(0, sid);
+        CHECK(strcmp(sid, "S001") == 0);
+        station_id_format(202, sid);
+        CHECK(strcmp(sid, "S203") == 0);
+    }
     train_index_init(&index);
     CHECK(index.bst.root == nullptr);
     CHECK(index.btree.root == nullptr);
@@ -572,9 +657,19 @@ static void test_services_and_persistence(void)
     CHECK(first.stations.length == 4);
     CHECK(station_find(&first.stations, "杭州西") != nullptr);
     CHECK(station_find(&first.stations, "不存在") == nullptr);
+    CHECK(station_hash_find(&first, "杭州西") != nullptr);
+    CHECK(station_hash_find(&first, "不存在") == nullptr);
+    CHECK(station_hash_find_by_id(&first, "S001") != nullptr);
+    CHECK(station_hash_find_by_id(&first, "S001") != nullptr &&
+          strcmp(station_hash_find_by_id(&first, "S001")->station,
+                 "杭州西") == 0);
+    CHECK(station_hash_find_by_id(&first, "S999") == nullptr);
+    CHECK(access("data/state/btree_index.idx", F_OK) == 0);
     CHECK(strcmp(first.templates.data[0].current_station, "杭州西") == 0);
     CHECK(first.templates.data[0].from[0] == '\0');
     CHECK(first.trains.length == 0);
+    CHECK(train_index_lookup(&first, "G1") == nullptr);
+    CHECK(train_index_lookup_pos(&first, "G1") == -1);
     service_train_seat_stats(&first, "G1", &stats);
     CHECK(stats.total == 0);
     CHECK(stats.occupied == 0);
@@ -590,6 +685,12 @@ static void test_services_and_persistence(void)
     strcpy(train.arrive, "09:00");
     CHECK(service_train_add(&first, &train, &error) == 0);
     CHECK(first.trains.length == 1);
+    CHECK(train_index_lookup(&first, "G1") != nullptr);
+    CHECK(strcmp(train_index_lookup(&first, "G1")->id, "G1") == 0);
+    CHECK(train_index_lookup_mut(&first, "G1") ==
+          train_index_lookup(&first, "G1"));
+    CHECK(train_index_lookup_pos(&first, "G1") == 0);
+    CHECK(train_index_lookup(&first, "NOPE") == nullptr);
     CHECK(service_train_add(&first, &train, &error) == -1);
     CHECK(strstr(error.message, "already exists") != nullptr);
 
@@ -605,6 +706,9 @@ static void test_services_and_persistence(void)
     strcpy(train.current_station, "天津");
     CHECK(service_train_add(&first, &train, &error) == 0);
     CHECK(first.trains.length == 2);
+    CHECK(train_index_lookup(&first, "G9") != nullptr);
+    CHECK(train_index_lookup_pos(&first, "G9") == 1);
+    CHECK(train_index_lookup(&first, "G08") == nullptr);
 
     CHECK(service_group_create(&first, "G1", "second_seat", &error) == 0);
     CHECK(service_group_add_coach(&first, "G1", "2号车", "second_seat", &error) == 0);
@@ -679,6 +783,7 @@ static void test_services_and_persistence(void)
     CHECK(railsys_state_switch_date(&second, tomorrow, &error) == 0);
     CHECK(second.templates.length == 1);
     CHECK(second.trains.length == 0);
+    CHECK(train_index_lookup(&second, "G1") == nullptr);
     CHECK(second.group_count == 1);
     group = group_find(second.groups, second.group_count, "G1");
     CHECK(group != nullptr &&
@@ -695,6 +800,7 @@ static void test_services_and_persistence(void)
     strcpy(train.depart, "09:00");
     strcpy(train.arrive, "09:00");
     CHECK(service_train_add(&second, &train, &error) == 0);
+    CHECK(train_index_lookup(&second, "G1") != nullptr);
     CHECK(service_seat_alloc(&second, "G1", "1号车", 2, ids, SEAT_TOTAL,
                              &allocated, &error) == 0);
     CHECK(allocated == 2);
@@ -715,6 +821,8 @@ static void test_services_and_persistence(void)
 
     CHECK(railsys_state_switch_date(&second, today, &error) == 0);
     CHECK(second.trains.length == 2);
+    CHECK(train_index_lookup(&second, "G1") != nullptr);
+    CHECK(train_index_lookup(&second, "G9") != nullptr);
     group = group_find(second.groups, second.group_count, "G1");
     CHECK(group != nullptr &&
           count_used_seats(&group_find_coach(group, "1号车")->seats) == 2);
@@ -757,6 +865,21 @@ static void test_services_and_persistence(void)
     CHECK(stats.free == 0);
     CHECK(service_train_del(&second, "G9", &error) == 0);
     CHECK(second.trains.length == 1);
+    CHECK(train_index_lookup(&second, "G9") == nullptr);
+    CHECK(train_index_lookup(&second, "G1") != nullptr);
+    CHECK(access("data/state/btree_index.idx", F_OK) == 0);
+    {
+        BTree persisted;
+        RailsysError pindex_error;
+
+        btree_init(&persisted);
+        CHECK(train_index_load_persistent_btree(&persisted,
+                                               &pindex_error) == 0);
+        CHECK(btree_find(&persisted, "G1") != nullptr);
+        CHECK(btree_find(&persisted, "NOPE") == nullptr);
+        CHECK(btree_count_keys(&persisted) == 1);
+        btree_destroy(&persisted);
+    }
 
     railsys_state_destroy(&first);
     railsys_state_destroy(&second);
@@ -790,6 +913,9 @@ static void cleanup_temp(const char *original_cwd, const char *root)
     remove_files_in("data/state/seats");
     remove_files_in("data/state/groups");
     remove("data/state/groups/groups.csv");
+    remove("data/state/btree_index.idx");
+    remove("btree_test.idx");
+    remove("btree_empty.idx");
     remove("data/trains.state.csv");
     remove("data/trains.csv");
     rmdir("data/state/trains");
@@ -847,6 +973,7 @@ int main(void)
     test_bst();
     test_hash();
     test_btree();
+    test_btree_persistence();
     test_index_wrapper();
     test_groups_and_seats();
     test_services_and_persistence();

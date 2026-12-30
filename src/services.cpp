@@ -103,12 +103,8 @@ static int require_train_created(const RailsysState *state,
                                  const char *train_id,
                                  RailsysError *error)
 {
-    int i;
-
-    for (i = 0; i < state->trains.length; ++i) {
-        if (strcmp(state->trains.data[i].id, train_id) == 0) {
-            return 0;
-        }
+    if (train_index_lookup(state, train_id) != nullptr) {
+        return 0;
     }
     railsys_error_set(error, "train not created on this date: %s",
                       train_id);
@@ -166,17 +162,17 @@ static int validate_train_stations(const RailsysState *state,
                                    const Train *train,
                                    RailsysError *error)
 {
-    if (station_find(&state->stations, train->from) == nullptr) {
+    if (station_hash_find(state, train->from) == nullptr) {
         railsys_error_set(error, "unknown origin station: %s",
                           train->from);
         return -1;
     }
-    if (station_find(&state->stations, train->to) == nullptr) {
+    if (station_hash_find(state, train->to) == nullptr) {
         railsys_error_set(error, "unknown destination station: %s",
                           train->to);
         return -1;
     }
-    if (station_find(&state->stations, train->current_station) == nullptr) {
+    if (station_hash_find(state, train->current_station) == nullptr) {
         railsys_error_set(error, "unknown current station: %s",
                           train->current_station);
         return -1;
@@ -267,12 +263,17 @@ int service_train_add(RailsysState *state, const Train *train,
     } else if (prepare_train_route(state, &actual, error) != 0) {
         return -1;
     }
-    if (seqlist_find_by_id(&state->trains, actual.id) != nullptr) {
+    if (train_index_lookup(state, actual.id) != nullptr) {
         railsys_error_set(error, "train already exists: %s", actual.id);
         return -1;
     }
     if (seqlist_add(&state->trains, &actual) != 0) {
         railsys_error_set(error, "train storage is full");
+        return -1;
+    }
+    if (train_index_add_id(state, actual.id,
+                           state->trains.length - 1) != 0) {
+        railsys_error_set(error, "cannot update train index");
         return -1;
     }
     if (train_state_save(state, error) != 0) {
@@ -298,7 +299,7 @@ int service_train_update(RailsysState *state, const char *id,
     if (require_editable(state, error) != 0) {
         return -1;
     }
-    target = seqlist_find_by_id(&state->trains, id);
+    target = train_index_lookup_mut(state, id);
     if (target == nullptr) {
         railsys_error_set(error, "train not found: %s", id);
         return -1;
@@ -350,7 +351,7 @@ int service_train_del(RailsysState *state, const char *id,
     if (require_editable(state, error) != 0) {
         return -1;
     }
-    if (seqlist_find_by_id(&state->trains, id) == nullptr) {
+    if (train_index_lookup(state, id) == nullptr) {
         railsys_error_set(error, "train not found: %s", id);
         return -1;
     }
@@ -388,6 +389,7 @@ int service_train_del(RailsysState *state, const char *id,
         railsys_error_set(error, "train not found: %s", id);
         return -1;
     }
+    train_index_rebuild(state);
     if (train_state_save(state, error) != 0 ||
         route_state_save(state, error) != 0 ||
         booking_state_save(&state->bookings, state->current_date,
@@ -437,8 +439,7 @@ static int template_available_for_route(const RailsysState *state,
     if (strcmp(tpl->current_station, from) != 0) {
         return 0;
     }
-    if (seqlist_find_by_id((SeqList *)&state->trains, template_id) !=
-        nullptr) {
+    if (train_index_lookup(state, template_id) != nullptr) {
         return 0;
     }
     return 1;
@@ -529,6 +530,11 @@ static int create_train_on_plan_with_template(
     }
     if (seqlist_add(&state->trains, &actual) != 0) {
         railsys_error_set(error, "train storage is full");
+        return -1;
+    }
+    if (train_index_add_id(state, actual.id,
+                           state->trains.length - 1) != 0) {
+        railsys_error_set(error, "cannot update train index");
         return -1;
     }
     if (auto_create_formation != 0 &&
@@ -1138,7 +1144,7 @@ int service_passenger_purchase(RailsysState *state, const char *train_id,
     if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
-    train = seqlist_find_by_id((SeqList *)&state->trains, train_id);
+    train = train_index_lookup(state, train_id);
     if (train == nullptr) {
         railsys_error_set(error, "train not found: %s", train_id);
         return -1;
@@ -1355,7 +1361,7 @@ int service_passenger_purchase_seat(
     if (require_train_created(state, train_id, error) != 0) {
         return -1;
     }
-    train = seqlist_find_by_id((SeqList *)&state->trains, train_id);
+    train = train_index_lookup(state, train_id);
     if (train == nullptr) {
         railsys_error_set(error, "train not found: %s", train_id);
         return -1;
@@ -1819,7 +1825,7 @@ int service_template_add(RailsysState *state, const char *id,
         return -1;
     }
     if (current_station == nullptr || current_station[0] == '\0' ||
-        station_find(&state->stations, current_station) == nullptr) {
+        station_hash_find(state, current_station) == nullptr) {
         railsys_error_set(error, "请选择有效的当前站");
         return -1;
     }
@@ -1856,7 +1862,7 @@ int service_template_del(RailsysState *state, const char *id,
         railsys_error_set(error, "列车不存在: %s", id);
         return -1;
     }
-    if (seqlist_find_by_id(&state->trains, id) != nullptr) {
+    if (train_index_lookup(state, id) != nullptr) {
         if (service_train_del(state, id, error) != 0) {
             return -1;
         }
@@ -1915,7 +1921,7 @@ int service_create_train_on_route(RailsysState *state,
         railsys_error_set(error, "请先选择或创建列车: %s", train_id);
         return -1;
     }
-    if (seqlist_find_by_id(&state->trains, train_id) != nullptr) {
+    if (train_index_lookup(state, train_id) != nullptr) {
         railsys_error_set(error, "该列车今日已开行: %s", train_id);
         return -1;
     }
@@ -1968,6 +1974,11 @@ int service_create_train_on_route(RailsysState *state,
         railsys_error_set(error, "车次数量已达上限");
         return -1;
     }
+    if (train_index_add_id(state, actual.id,
+                           state->trains.length - 1) != 0) {
+        railsys_error_set(error, "cannot update train index");
+        return -1;
+    }
     if (ensure_group_for_train(state, train_id, error) != 0) {
         return -1;
     }
@@ -2016,7 +2027,7 @@ int service_create_train_on_route_def(RailsysState *state,
         railsys_error_set(error, "请先选择或创建列车: %s", train_id);
         return -1;
     }
-    if (seqlist_find_by_id(&state->trains, train_id) != nullptr) {
+    if (train_index_lookup(state, train_id) != nullptr) {
         railsys_error_set(error, "该列车今日已开行: %s", train_id);
         return -1;
     }
@@ -2069,6 +2080,11 @@ int service_create_train_on_route_def(RailsysState *state,
         railsys_error_set(error, "车次数量已达上限");
         return -1;
     }
+    if (train_index_add_id(state, actual.id,
+                           state->trains.length - 1) != 0) {
+        railsys_error_set(error, "cannot update train index");
+        return -1;
+    }
     if (ensure_group_for_train(state, train_id, error) != 0) {
         return -1;
     }
@@ -2100,8 +2116,8 @@ int service_route_add(RailsysState *state, const char *name,
         railsys_error_set(error, "请选择路线起点与终点");
         return -1;
     }
-    if (station_find(&state->stations, from) == nullptr ||
-        station_find(&state->stations, to) == nullptr) {
+    if (station_hash_find(state, from) == nullptr ||
+        station_hash_find(state, to) == nullptr) {
         railsys_error_set(error, "站点不存在");
         return -1;
     }
@@ -2601,11 +2617,9 @@ int service_find_transfer_plans(const RailsysState *state,
 
         for (i = 0; i < top_count && produced < max_out; ++i) {
             const Train *t1 =
-                seqlist_find_by_id((SeqList *)&state->trains,
-                                   top[i].train1);
+                train_index_lookup(state, top[i].train1);
             const Train *t2 =
-                seqlist_find_by_id((SeqList *)&state->trains,
-                                   top[i].train2);
+                train_index_lookup(state, top[i].train2);
             int free1;
             int free2;
 
@@ -2702,7 +2716,7 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
     if (require_editable(state, error) != 0) {
         return -1;
     }
-    old = seqlist_find_by_id(&state->trains, old_id);
+    old = train_index_lookup_mut(state, old_id);
     if (old == nullptr) {
         railsys_error_set(error, "train not found: %s", old_id);
         return -1;
@@ -2789,7 +2803,7 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
                 tpl->current_station, old_from);
             return -1;
         }
-        if (seqlist_find_by_id(&state->trains, target_id) != nullptr) {
+        if (train_index_lookup(state, target_id) != nullptr) {
             railsys_error_set(error, "该列车今日已开行: %s", target_id);
             return -1;
         }
@@ -2847,6 +2861,7 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
             railsys_error_set(error, "车次数量已达上限");
             return -1;
         }
+        train_index_rebuild(state);
         if (ensure_group_for_train(state, target_id, error) != 0) {
             return -1;
         }
@@ -2854,7 +2869,7 @@ int service_train_trip_update(RailsysState *state, const char *old_id,
         if (route_changed) {
             clear_train_seat_usage(state, old_id);
         }
-        old = seqlist_find_by_id(&state->trains, old_id);
+        old = train_index_lookup_mut(state, old_id);
         if (old == nullptr) {
             railsys_error_set(error, "train not found: %s", old_id);
             return -1;
